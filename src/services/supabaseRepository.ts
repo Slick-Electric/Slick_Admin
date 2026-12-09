@@ -9,10 +9,14 @@ import type {
   Driver,
   DriverDocType,
   DriverDocument,
+  DriverSubscription,
   MediaRecord,
+  PlanFrequency,
+  SubscriptionPlan,
   SyncedDriverPayload,
   Vehicle,
 } from '../types';
+import { computePenaltyAmount, round2 } from '../utils/billing';
 
 export class SupabaseSchemaMissingError extends Error {
   constructor(message = 'Supabase tables are not created yet. Run 001_slick_admin_schema.sql in your Supabase SQL Editor.') {
@@ -999,6 +1003,7 @@ export async function sbCreateDriver(payload: Partial<Driver>): Promise<Driver> 
       application_status: payload.applicationStatus || 'Registration Completed',
       deposit_amount_inr: payload.depositAmountInr ?? 5000,
       deposit_status: payload.depositStatus || 'Pending',
+      subscription: payload.subscription ?? null,
       live_map_url: payload.liveMapUrl || null,
       last_app_sync_at: now,
     })
@@ -1054,6 +1059,7 @@ export async function sbUpdateDriver(id: string, payload: Partial<Driver>): Prom
   if (payload.depositTransactionRef !== undefined) updateFields.deposit_transaction_ref = payload.depositTransactionRef || null;
   if (payload.depositPaidAt !== undefined) updateFields.deposit_paid_at = payload.depositPaidAt || null;
   if (payload.depositNotes !== undefined) updateFields.deposit_notes = payload.depositNotes || null;
+  if ('subscription' in payload) updateFields.subscription = payload.subscription ?? null;
   if (payload.liveMapUrl !== undefined) updateFields.live_map_url = payload.liveMapUrl || null;
 
   const { error } = await sb.from('drivers').update(updateFields).eq('id', id);
@@ -1159,6 +1165,7 @@ export async function sbGetSyncedDrivers(): Promise<SyncedDriverPayload[]> {
         rejected: docs.filter((x) => x.verificationStatus === 'Rejected').length,
         total: docs.length,
       },
+      subscription: d.subscription || null,
       updatedAt: d.updatedAt,
     };
   });
@@ -1287,4 +1294,233 @@ export async function sbUpdateDriverDeposit(
     depositPaidAt: '',
     depositNotes: '',
   });
+}
+
+// ============================================================================
+// BILLING: SUBSCRIPTION PLANS & DRIVER SUBSCRIPTIONS
+// ============================================================================
+function getDefaultSubscriptionPlans(ts = new Date().toISOString()): SubscriptionPlan[] {
+  return [
+    {
+      id: 'plan-weekly-std',
+      name: 'Weekly Standard (Mon–Sat)',
+      frequency: 'weekly',
+      baseAmountInr: 1200,
+      gstEnabled: true,
+      gstPercent: 18,
+      cycleStartDayOfWeek: 1,
+      cycleEndDayOfWeek: 6,
+      gracePeriodHours: 24,
+      penaltyType: 'percentage',
+      penaltyValue: 50,
+      penaltyFrequency: 'one_time',
+      description: 'Weekly rental cycle Monday to Saturday. 24h grace period; 50% late fee after grace.',
+      isActive: true,
+      createdAt: ts,
+      updatedAt: ts,
+    },
+    {
+      id: 'plan-daily-flex',
+      name: 'Daily Flex Pass',
+      frequency: 'daily',
+      baseAmountInr: 220,
+      gstEnabled: true,
+      gstPercent: 18,
+      dailyStartTime: '06:00',
+      dailyEndTime: '23:59',
+      gracePeriodHours: 12,
+      penaltyType: 'fixed',
+      penaltyValue: 50,
+      penaltyFrequency: 'one_time',
+      description: 'Daily shift billing with 12-hour grace window.',
+      isActive: true,
+      createdAt: ts,
+      updatedAt: ts,
+    },
+    {
+      id: 'plan-monthly-pro',
+      name: 'Monthly Pro Fleet',
+      frequency: 'monthly',
+      baseAmountInr: 4500,
+      gstEnabled: true,
+      gstPercent: 18,
+      cycleStartDayOfMonth: 1,
+      cycleEndDayOfMonth: 0,
+      gracePeriodHours: 48,
+      penaltyType: 'percentage',
+      penaltyValue: 10,
+      penaltyFrequency: 'one_time',
+      description: 'Full month rental (1st to Month End) with 48h grace period.',
+      isActive: true,
+      createdAt: ts,
+      updatedAt: ts,
+    },
+  ];
+}
+
+function hydratePlanRow(r: Record<string, unknown>): SubscriptionPlan {
+  return {
+    id: String(r.id),
+    name: String(r.name),
+    frequency: r.frequency as PlanFrequency,
+    customCycleDays: r.custom_cycle_days != null ? Number(r.custom_cycle_days) : undefined,
+    baseAmountInr: Number(r.base_amount_inr ?? 0),
+    gstEnabled: Boolean(r.gst_enabled),
+    gstPercent: Number(r.gst_percent ?? 18),
+    cycleStartDayOfWeek: r.cycle_start_day_of_week != null ? Number(r.cycle_start_day_of_week) : undefined,
+    cycleEndDayOfWeek: r.cycle_end_day_of_week != null ? Number(r.cycle_end_day_of_week) : undefined,
+    cycleStartDayOfMonth: r.cycle_start_day_of_month != null ? Number(r.cycle_start_day_of_month) : undefined,
+    cycleEndDayOfMonth: r.cycle_end_day_of_month != null ? Number(r.cycle_end_day_of_month) : undefined,
+    dailyStartTime: r.daily_start_time ? String(r.daily_start_time) : undefined,
+    dailyEndTime: r.daily_end_time ? String(r.daily_end_time) : undefined,
+    gracePeriodHours: Number(r.grace_period_hours ?? 24),
+    penaltyType: (r.penalty_type as SubscriptionPlan['penaltyType']) || 'percentage',
+    penaltyValue: Number(r.penalty_value ?? 0),
+    penaltyFrequency: (r.penalty_frequency as SubscriptionPlan['penaltyFrequency']) || 'one_time',
+    description: r.description ? String(r.description) : undefined,
+    isActive: r.is_active !== false,
+    createdAt: String(r.created_at || new Date().toISOString()),
+    updatedAt: String(r.updated_at || new Date().toISOString()),
+  };
+}
+
+function serializePlanPayload(payload: Partial<SubscriptionPlan>) {
+  return {
+    name: payload.name,
+    frequency: payload.frequency,
+    custom_cycle_days: payload.customCycleDays ?? null,
+    base_amount_inr: Number(payload.baseAmountInr ?? 0),
+    gst_enabled: Boolean(payload.gstEnabled),
+    gst_percent: Number(payload.gstPercent ?? 18),
+    cycle_start_day_of_week: payload.cycleStartDayOfWeek ?? null,
+    cycle_end_day_of_week: payload.cycleEndDayOfWeek ?? null,
+    cycle_start_day_of_month: payload.cycleStartDayOfMonth ?? null,
+    cycle_end_day_of_month: payload.cycleEndDayOfMonth ?? null,
+    daily_start_time: payload.dailyStartTime || null,
+    daily_end_time: payload.dailyEndTime || null,
+    grace_period_hours: Number(payload.gracePeriodHours ?? 24),
+    penalty_type: payload.penaltyType || 'percentage',
+    penalty_value: Number(payload.penaltyValue ?? 0),
+    penalty_frequency: payload.penaltyFrequency || 'one_time',
+    description: payload.description || null,
+    is_active: payload.isActive !== false,
+  };
+}
+
+export async function sbGetSubscriptionPlans(): Promise<SubscriptionPlan[]> {
+  const sb = assertSupabase();
+  const { data, error } = await sb
+    .from('subscription_plans')
+    .select('*')
+    .order('created_at', { ascending: false });
+  if (error) {
+    if (error.code === 'PGRST205' || error.message.includes('schema cache') || error.message.includes('does not exist')) {
+      return getDefaultSubscriptionPlans();
+    }
+    handleSbError(error);
+  }
+  return (data || []).map((r) => hydratePlanRow(r as Record<string, unknown>));
+}
+
+export async function sbCreateSubscriptionPlan(
+  payload: Partial<SubscriptionPlan>
+): Promise<SubscriptionPlan> {
+  const sb = assertSupabase();
+  const id = payload.id || `plan-${crypto.randomUUID().slice(0, 8)}`;
+  const { data, error } = await sb
+    .from('subscription_plans')
+    .insert({ id, ...serializePlanPayload(payload) })
+    .select('*')
+    .single();
+  handleSbError(error);
+  return hydratePlanRow(data as Record<string, unknown>);
+}
+
+export async function sbUpdateSubscriptionPlan(
+  id: string,
+  payload: Partial<SubscriptionPlan>
+): Promise<SubscriptionPlan> {
+  const sb = assertSupabase();
+  const { data, error } = await sb
+    .from('subscription_plans')
+    .update(serializePlanPayload(payload))
+    .eq('id', id)
+    .select('*')
+    .single();
+  handleSbError(error);
+  return hydratePlanRow(data as Record<string, unknown>);
+}
+
+export async function sbDeleteSubscriptionPlan(id: string): Promise<void> {
+  const sb = assertSupabase();
+  const { error } = await sb.from('subscription_plans').delete().eq('id', id);
+  handleSbError(error);
+}
+
+export async function sbAssignDriverSubscription(
+  driverId: string,
+  subscription: DriverSubscription | null
+): Promise<{ ok: boolean; subscription: DriverSubscription | null }> {
+  const updated = await sbUpdateDriver(driverId, { subscription });
+  return { ok: true, subscription: updated.subscription || null };
+}
+
+export async function sbUpdateDriverSubscriptionPayment(
+  driverId: string,
+  payload: {
+    action: 'pay' | 'waive' | 'reset';
+    paymentMethod?: string;
+    transactionRef?: string;
+  }
+): Promise<{ ok: boolean; subscription: DriverSubscription | null }> {
+  const all = await sbGetDrivers();
+  const drv = all.find((d) => d.id === driverId);
+  if (!drv || !drv.subscription) {
+    throw new Error('No active subscription found for this driver');
+  }
+  const sub = drv.subscription;
+  const now = new Date().toISOString();
+  let nextStatus: DriverSubscription['paymentStatus'] = 'Pending';
+  let paidAt = sub.paidAt;
+  let paymentMethod = sub.paymentMethod;
+  let transactionRef = sub.transactionRef;
+
+  if (payload.action === 'pay') {
+    nextStatus = 'Paid';
+    paidAt = now;
+    paymentMethod = payload.paymentMethod || 'UPI';
+    transactionRef = payload.transactionRef || '';
+  } else if (payload.action === 'waive') {
+    nextStatus = 'Waived';
+    paidAt = now;
+    paymentMethod = 'Waived';
+  } else {
+    nextStatus = 'Pending';
+    paidAt = undefined;
+    paymentMethod = undefined;
+    transactionRef = undefined;
+  }
+
+  const penaltyEval = computePenaltyAmount(
+    sub.totalAmountInr,
+    sub,
+    sub.graceEndsAt,
+    nextStatus
+  );
+  const resolvedStatus: DriverSubscription['paymentStatus'] =
+    nextStatus === 'Pending' && penaltyEval.isOverdue ? 'Overdue' : nextStatus;
+
+  const updatedSub: DriverSubscription = {
+    ...sub,
+    paymentStatus: resolvedStatus,
+    paymentMethod,
+    transactionRef,
+    paidAt,
+    penaltyAmountInr: penaltyEval.penaltyAmountInr,
+    finalPayableInr: round2(sub.totalAmountInr + penaltyEval.penaltyAmountInr),
+    updatedAt: now,
+  };
+
+  await sbUpdateDriver(driverId, { subscription: updatedSub });
+  return { ok: true, subscription: updatedSub };
 }

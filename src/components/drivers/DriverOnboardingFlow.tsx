@@ -23,10 +23,13 @@ import type {
   Driver,
   DriverDocType,
   DriverDocument,
+  SubscriptionPlan,
 } from '../../types';
 import { api, uploadMediaFile, validateMediaFile } from '../../services/api';
+import { calculateDriverSubscription, formatReadableDate, todayYmd } from '../../utils/billing';
 import { lookupIndianPinCode } from '../../utils/pincodeLookup';
 import { FieldLabel, Input, Select, StatusBadge, Textarea } from '../ui/Common';
+import { PlanPreviewSelector } from './DriverSubscriptionSection';
 
 const DRAFT_STORAGE_KEY = 'slick_driver_onboarding_draft_v1';
 
@@ -158,6 +161,10 @@ interface DraftState {
   // Step 6
   documents: Record<DriverDocType, DriverDocument>;
   // Step 7
+  selectedPlanId: string;
+  planStartDateMode: 'today' | 'custom';
+  planCustomStartDate: string;
+  planProrationMode: 'prorated' | 'full_cycle';
   acceptedTerms: boolean;
   acceptedPrivacy: boolean;
   updatedAt: string;
@@ -225,6 +232,10 @@ function createInitialDraft(): DraftState {
       profile_selfie: makeDoc('profile_selfie'),
       delivery_company_id: makeDoc('delivery_company_id'),
     },
+    selectedPlanId: '',
+    planStartDateMode: 'today',
+    planCustomStartDate: todayYmd(),
+    planProrationMode: 'prorated',
     acceptedTerms: false,
     acceptedPrivacy: false,
     updatedAt: new Date().toISOString(),
@@ -233,6 +244,7 @@ function createInitialDraft(): DraftState {
 
 interface DriverOnboardingFlowProps {
   depositSettings: DepositSettings;
+  subscriptionPlans: SubscriptionPlan[];
   onClose: () => void;
   onSubmitted: (driver: Driver) => Promise<void>;
   onRefresh?: () => Promise<void>;
@@ -240,6 +252,7 @@ interface DriverOnboardingFlowProps {
 
 export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
   depositSettings,
+  subscriptionPlans,
   onClose,
   onSubmitted,
   onRefresh,
@@ -667,14 +680,33 @@ export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
     updateDraft({ step: Math.max(1, draft.step - 1) });
   };
 
+  const activePlans = subscriptionPlans.filter((p) => p.isActive !== false);
+
   const handleFinalSubmit = async () => {
     setStepError(null);
+    if (activePlans.length > 0 && !draft.selectedPlanId) {
+      setStepError('Please select a subscription plan before submitting.');
+      return;
+    }
     if (!draft.acceptedTerms || !draft.acceptedPrivacy) {
       setStepError('Please accept both Terms & Conditions and Privacy Policy before submitting.');
       return;
     }
     setSubmitting(true);
     try {
+      const chosenPlan = activePlans.find((p) => p.id === draft.selectedPlanId) || null;
+      const builtSubscription = chosenPlan
+        ? calculateDriverSubscription({
+            plan: chosenPlan,
+            startDateMode: draft.planStartDateMode || 'today',
+            startDate:
+              (draft.planStartDateMode || 'today') === 'custom'
+                ? draft.planCustomStartDate || todayYmd()
+                : todayYmd(),
+            prorationMode: draft.planProrationMode || 'prorated',
+          })
+        : null;
+
       const payload: Partial<Driver> = {
         fullName: draft.fullName.trim(),
         mobileNumber: `+91 ${draft.mobileDigits}`,
@@ -725,12 +757,24 @@ export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
         applicationStatus: 'Registration Completed',
         depositAmountInr: depositSettings.fixedAmountInr,
         depositStatus: 'Pending',
+        subscription: builtSubscription,
       };
 
       const created = await api.createDriver(payload);
+      if (builtSubscription) {
+        await api
+          .assignDriverSubscription(created.id, {
+            subscription: builtSubscription,
+            mobileNumber: created.mobileNumber,
+          })
+          .catch(() => undefined);
+      }
+      const createdWithSub = builtSubscription
+        ? { ...created, subscription: builtSubscription }
+        : created;
       localStorage.removeItem(DRAFT_STORAGE_KEY);
-      setSubmittedDriver(created);
-      await onSubmitted(created);
+      setSubmittedDriver(createdWithSub);
+      await onSubmitted(createdWithSub);
     } catch (err) {
       setStepError(err instanceof Error ? err.message : 'Submission failed');
     } finally {
@@ -971,6 +1015,37 @@ export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
               </div>
             )}
           </div>
+
+          {submittedDriver.subscription && (
+            <div className="mt-4 rounded-2xl border border-slate-200 bg-white p-4 text-left space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-[#3F6212]">
+                    Selected Subscription Plan
+                  </p>
+                  <p className="text-sm font-extrabold text-slate-950 mt-0.5">
+                    {submittedDriver.subscription.planName}
+                  </p>
+                </div>
+                <StatusBadge status={submittedDriver.subscription.paymentStatus} />
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-xs text-slate-600 pt-1">
+                <div>
+                  <span className="text-slate-400 block text-[11px]">Cycle</span>
+                  <span className="font-semibold text-slate-900">
+                    {formatReadableDate(submittedDriver.subscription.cycleStartDate)} →{' '}
+                    {formatReadableDate(submittedDriver.subscription.cycleEndDate)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block text-[11px]">Cycle Payable</span>
+                  <span className="font-bold text-slate-950">
+                    ₹{Number(submittedDriver.subscription.finalPayableInr || 0).toLocaleString('en-IN')}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="mt-5 rounded-2xl border border-slate-200 bg-slate-50 p-4 text-left space-y-3">
             <p className="text-xs font-bold uppercase tracking-wider text-slate-500">
@@ -2152,6 +2227,29 @@ export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
               </dl>
             </div>
           ))}
+
+          {/* Subscription Plan Selection during Onboarding */}
+          <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+            <div>
+              <h4 className="text-xs font-bold uppercase tracking-wider text-[#3F6212]">
+                Subscription Plan Selection {activePlans.length > 0 ? '*' : ''}
+              </h4>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Choose the driver&apos;s Daily, Weekly, or Monthly billing plan before submitting.
+              </p>
+            </div>
+            <PlanPreviewSelector
+              plans={subscriptionPlans}
+              selectedPlanId={draft.selectedPlanId || ''}
+              onSelectPlanId={(planId) => updateDraft({ selectedPlanId: planId })}
+              startDateMode={draft.planStartDateMode || 'today'}
+              onStartDateModeChange={(mode) => updateDraft({ planStartDateMode: mode })}
+              customStartDate={draft.planCustomStartDate || todayYmd()}
+              onCustomStartDateChange={(date) => updateDraft({ planCustomStartDate: date })}
+              prorationMode={draft.planProrationMode || 'prorated'}
+              onProrationModeChange={(mode) => updateDraft({ planProrationMode: mode })}
+            />
+          </div>
 
           <div className="space-y-3 pt-2">
             <label className="flex items-start gap-2.5 text-xs text-slate-600 cursor-pointer">

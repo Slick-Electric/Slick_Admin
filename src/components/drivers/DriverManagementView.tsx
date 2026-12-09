@@ -27,6 +27,7 @@ import type {
   Driver,
   DriverApplicationStatus,
   DriverDocType,
+  SubscriptionPlan,
   Vehicle,
 } from '../../types';
 import { api } from '../../services/api';
@@ -40,6 +41,7 @@ import {
   formatDate,
 } from '../ui/Common';
 import { DriverOnboardingFlow } from './DriverOnboardingFlow';
+import { DriverSubscriptionSection } from './DriverSubscriptionSection';
 
 interface DriverManagementViewProps {
   drivers: Driver[];
@@ -47,6 +49,7 @@ interface DriverManagementViewProps {
   batteries: Battery[];
   chargers: Charger[];
   depositSettings: DepositSettings;
+  subscriptionPlans: SubscriptionPlan[];
   initialOnboardingOpen?: boolean;
   onConsumeOnboardingFlag?: () => void;
   onRefresh: () => Promise<void>;
@@ -84,6 +87,7 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
   batteries,
   chargers,
   depositSettings,
+  subscriptionPlans,
   initialOnboardingOpen = false,
   onConsumeOnboardingFlag,
   onRefresh,
@@ -236,6 +240,7 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
     return (
       <DriverOnboardingFlow
         depositSettings={depositSettings}
+        subscriptionPlans={subscriptionPlans}
         onClose={() => setViewMode('list')}
         onSubmitted={async (created) => {
           await onRefresh();
@@ -593,6 +598,12 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                 ))}
               </Select>
             </div>
+
+            <DriverSubscriptionSection
+              driver={selectedDriver}
+              plans={subscriptionPlans}
+              onRefresh={onRefresh}
+            />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1 text-xs">
@@ -980,6 +991,7 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                   <th className="py-3.5 px-4 font-semibold">Assigned Vehicle / BMS</th>
                   <th className="py-3.5 px-4 font-semibold">KYC Verified</th>
                   <th className="py-3.5 px-4 font-semibold">Deposit</th>
+                  <th className="py-3.5 px-4 font-semibold">Subscription</th>
                   <th className="py-3.5 px-4 font-semibold">Application Status</th>
                   <th className="py-3.5 px-4 font-semibold text-right">Actions</th>
                 </tr>
@@ -1034,6 +1046,18 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                       </td>
                       <td className="py-3.5 px-4">
                         <StatusBadge status={d.depositStatus || 'Pending'} />
+                      </td>
+                      <td className="py-3.5 px-4">
+                        {d.subscription ? (
+                          <div className="space-y-1">
+                            <div className="font-semibold text-slate-900">
+                              {d.subscription.planName}
+                            </div>
+                            <StatusBadge status={d.subscription.paymentStatus} />
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">No Plan</span>
+                        )}
                       </td>
                       <td className="py-3.5 px-4">
                         <StatusBadge status={d.applicationStatus} />

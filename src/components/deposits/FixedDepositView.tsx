@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Calendar,
   CheckCircle2,
   CreditCard,
+  Edit3,
   IndianRupee,
   Mail,
   RefreshCw,
@@ -9,22 +11,29 @@ import {
   Search,
   SkipForward,
   Wallet,
+  X,
 } from 'lucide-react';
-import type { DepositSettings, Driver } from '../../types';
+import type { DepositSettings, Driver, SubscriptionPlan } from '../../types';
 import { api } from '../../services/api';
 import { FieldLabel, Input, Select, StatusBadge, Textarea, formatDate } from '../ui/Common';
+import { SubscriptionPlansTab } from './SubscriptionPlansTab';
 
 interface FixedDepositViewProps {
   settings: DepositSettings;
   drivers: Driver[];
+  subscriptionPlans: SubscriptionPlan[];
   onRefresh: () => Promise<void>;
 }
 
 export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
   settings,
   drivers,
+  subscriptionPlans,
   onRefresh,
 }) => {
+  const [billingTab, setBillingTab] = useState<'deposit' | 'plans'>('deposit');
+  const [isEditingDeposit, setIsEditingDeposit] = useState(false);
+
   const [amountInput, setAmountInput] = useState(String(settings.fixedAmountInr ?? 5000));
   const [titleInput, setTitleInput] = useState(
     settings.title || 'Slick Electric Security Deposit'
@@ -68,7 +77,8 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
         requireBeforeAssignment: requireBeforeAssign,
       });
       await onRefresh();
-      setSettingsMsg('Fixed deposit settings saved.');
+      setIsEditingDeposit(false);
+      setSettingsMsg('Security deposit settings saved.');
     } catch (err) {
       setSettingsMsg(err instanceof Error ? err.message : 'Failed to save deposit settings');
     } finally {
@@ -169,14 +179,72 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
   const pendingCount = drivers.filter((d) => (d.depositStatus || 'Pending') === 'Pending').length;
   const skippedCount = drivers.filter((d) => d.depositStatus === 'Skipped').length;
 
+  const handleCancelDepositEdit = () => {
+    setAmountInput(String(settings.fixedAmountInr ?? 5000));
+    setTitleInput(settings.title || 'Slick Electric Security Deposit');
+    setUpiInput(settings.upiId || '');
+    setInstructionsInput(settings.instructions || '');
+    setRequireBeforeAssign(settings.requireBeforeAssignment);
+    setIsEditingDeposit(false);
+    setSettingsMsg(null);
+  };
+
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-slate-950">Fixed Deposit</h1>
-        <p className="text-sm text-slate-500 mt-0.5">
-          Configure the fixed security deposit amount required after driver onboarding to assign a vehicle (with optional skip).
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-950">Billing</h1>
+          <p className="text-sm text-slate-500 mt-0.5">
+            Manage security deposit setup and Daily / Weekly / Monthly driver subscription plans.
+          </p>
+        </div>
+
+        {/* Billing Sub-Tabs: Security Deposit | Subscription Plans */}
+        <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1 self-start">
+          <button
+            type="button"
+            onClick={() => setBillingTab('deposit')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-colors ${
+              billingTab === 'deposit'
+                ? 'bg-[#C8F23A] text-slate-950'
+                : 'text-slate-600 hover:text-slate-950'
+            }`}
+          >
+            <IndianRupee className="w-3.5 h-3.5" />
+            Security Deposit
+          </button>
+          <button
+            type="button"
+            onClick={() => setBillingTab('plans')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-colors ${
+              billingTab === 'plans'
+                ? 'bg-[#C8F23A] text-slate-950'
+                : 'text-slate-600 hover:text-slate-950'
+            }`}
+          >
+            <Calendar className="w-3.5 h-3.5" />
+            Subscription Plans
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] ${
+                billingTab === 'plans'
+                  ? 'bg-slate-950 text-[#C8F23A]'
+                  : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {subscriptionPlans.length}
+            </span>
+          </button>
+        </div>
       </div>
+
+      {billingTab === 'plans' ? (
+        <SubscriptionPlansTab
+          plans={subscriptionPlans}
+          drivers={drivers}
+          onRefresh={onRefresh}
+        />
+      ) : (
+        <>
 
       {/* KPI Row */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
@@ -235,84 +303,155 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
         </div>
       </div>
 
-      {/* Deposit Configuration Form */}
-      <form
-        onSubmit={handleSaveSettings}
-        className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4"
-      >
+      {/* Security Deposit Setup (Read-Only by default; Edit button unlocks fields) */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
-            <h2 className="text-base font-bold text-slate-950">Fixed Deposit Configuration</h2>
+            <h2 className="text-base font-bold text-slate-950">Security Deposit Setup</h2>
             <p className="text-xs text-slate-500">
-              Set the amount requested right after driver onboarding.
+              {isEditingDeposit
+                ? 'Update the refundable security deposit amount and payment instructions.'
+                : 'View current security deposit setup. Click Edit to modify.'}
             </p>
           </div>
-          {settingsMsg && (
-            <span className="text-xs font-semibold text-[#3F6212] bg-[#ECFCCB] px-3 py-1 rounded-full">
-              {settingsMsg}
-            </span>
-          )}
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div>
-            <FieldLabel label="Fixed Deposit Amount (₹ INR)" required />
-            <Input
-              type="number"
-              min={0}
-              value={amountInput}
-              onChange={(e) => setAmountInput(e.target.value)}
-              placeholder="e.g. 5000"
-              required
-            />
-          </div>
-          <div>
-            <FieldLabel label="Deposit Title" />
-            <Input
-              value={titleInput}
-              onChange={(e) => setTitleInput(e.target.value)}
-              placeholder="Slick Electric Security Deposit"
-            />
-          </div>
-          <div>
-            <FieldLabel label="Payment UPI ID" hint="Shown after onboarding" />
-            <Input
-              value={upiInput}
-              onChange={(e) => setUpiInput(e.target.value)}
-              placeholder="e.g. slickelectric@okaxis"
-            />
-          </div>
-          <div className="sm:col-span-3">
-            <FieldLabel label="Payment Instructions" />
-            <Textarea
-              rows={2}
-              value={instructionsInput}
-              onChange={(e) => setInstructionsInput(e.target.value)}
-              placeholder="Refundable security deposit required to assign a fleet vehicle..."
-            />
+          <div className="flex items-center gap-2">
+            {settingsMsg && (
+              <span className="text-xs font-semibold text-[#3F6212] bg-[#ECFCCB] px-3 py-1 rounded-full">
+                {settingsMsg}
+              </span>
+            )}
+            {!isEditingDeposit && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsMsg(null);
+                  setIsEditingDeposit(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-200 bg-white hover:border-slate-900 text-slate-900 text-xs font-bold transition-colors"
+              >
+                <Edit3 className="w-3.5 h-3.5" />
+                Edit
+              </button>
+            )}
           </div>
         </div>
 
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2 border-t border-slate-100">
-          <label className="flex items-center gap-2.5 text-xs font-medium text-slate-700 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={requireBeforeAssign}
-              onChange={(e) => setRequireBeforeAssign(e.target.checked)}
-              className="accent-[#65A30D] w-4 h-4"
-            />
-            Require deposit payment (or Skip override) before assigning a vehicle to a driver
-          </label>
-          <button
-            type="submit"
-            disabled={savingSettings}
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold transition-colors disabled:opacity-50"
-          >
-            <Save className="w-4 h-4" />
-            {savingSettings ? 'Saving...' : 'Save Deposit Amount'}
-          </button>
-        </div>
-      </form>
+        {!isEditingDeposit ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-1">
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
+              <span className="text-[11px] font-semibold text-slate-500 block">
+                Deposit Amount
+              </span>
+              <span className="text-lg font-extrabold text-slate-950 mt-0.5 block">
+                ₹{Number(settings.fixedAmountInr || 0).toLocaleString('en-IN')}
+              </span>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
+              <span className="text-[11px] font-semibold text-slate-500 block">
+                Deposit Title
+              </span>
+              <span className="text-xs font-bold text-slate-900 mt-1 block">
+                {settings.title || 'Slick Electric Security Deposit'}
+              </span>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
+              <span className="text-[11px] font-semibold text-slate-500 block">
+                Payment UPI ID
+              </span>
+              <span className="text-xs font-mono font-semibold text-slate-900 mt-1 block">
+                {settings.upiId || '—'}
+              </span>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
+              <span className="text-[11px] font-semibold text-slate-500 block">
+                Assignment Gate
+              </span>
+              <span className="text-xs font-bold text-slate-900 mt-1 block">
+                {settings.requireBeforeAssignment
+                  ? 'Required before vehicle assignment'
+                  : 'Optional before assignment'}
+              </span>
+            </div>
+            {settings.instructions && (
+              <div className="sm:col-span-2 lg:col-span-4 rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-600">
+                <span className="font-semibold text-slate-800">Instructions: </span>
+                {settings.instructions}
+              </div>
+            )}
+          </div>
+        ) : (
+          <form onSubmit={handleSaveSettings} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <FieldLabel label="Fixed Deposit Amount (₹ INR)" required />
+                <Input
+                  type="number"
+                  min={0}
+                  value={amountInput}
+                  onChange={(e) => setAmountInput(e.target.value)}
+                  placeholder="e.g. 5000"
+                  required
+                />
+              </div>
+              <div>
+                <FieldLabel label="Deposit Title" />
+                <Input
+                  value={titleInput}
+                  onChange={(e) => setTitleInput(e.target.value)}
+                  placeholder="Slick Electric Security Deposit"
+                />
+              </div>
+              <div>
+                <FieldLabel label="Payment UPI ID" hint="Shown after onboarding" />
+                <Input
+                  value={upiInput}
+                  onChange={(e) => setUpiInput(e.target.value)}
+                  placeholder="e.g. slickelectric@okaxis"
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <FieldLabel label="Payment Instructions" />
+                <Textarea
+                  rows={2}
+                  value={instructionsInput}
+                  onChange={(e) => setInstructionsInput(e.target.value)}
+                  placeholder="Refundable security deposit required to assign a fleet vehicle..."
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2 border-t border-slate-100">
+              <label className="flex items-center gap-2.5 text-xs font-medium text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={requireBeforeAssign}
+                  onChange={(e) => setRequireBeforeAssign(e.target.checked)}
+                  className="accent-[#65A30D] w-4 h-4"
+                />
+                Require deposit payment (or Skip override) before assigning a vehicle to a driver
+              </label>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCancelDepositEdit}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingSettings}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold transition-colors disabled:opacity-50"
+                >
+                  <Save className="w-4 h-4" />
+                  {savingSettings ? 'Saving...' : 'Save Deposit Setup'}
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+      </div>
 
       {/* Driver Deposit Ledger */}
       <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
@@ -587,6 +726,8 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

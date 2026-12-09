@@ -13,20 +13,24 @@ import type {
 import { isSupabaseConfigured } from '../lib/supabase';
 import {
   sbAssignComponent,
+  sbAssignDriverSubscription,
   sbCreateBattery,
   sbCreateCharger,
   sbCreateDriver,
+  sbCreateSubscriptionPlan,
   sbCreateVehicle,
   sbDeleteBattery,
   sbDeleteCharger,
   sbDeleteDriver,
   sbDeleteMedia,
+  sbDeleteSubscriptionPlan,
   sbDeleteVehicle,
   sbGetAssignments,
   sbGetBatteries,
   sbGetChargers,
   sbGetDepositSettings,
   sbGetDrivers,
+  sbGetSubscriptionPlans,
   sbGetSyncedDrivers,
   sbGetVehicles,
   sbRemoveComponent,
@@ -35,6 +39,8 @@ import {
   sbUpdateDepositSettings,
   sbUpdateDriver,
   sbUpdateDriverDeposit,
+  sbUpdateDriverSubscriptionPayment,
+  sbUpdateSubscriptionPlan,
   sbUpdateVehicle,
   sbUploadMediaFile,
 } from './supabaseRepository';
@@ -307,8 +313,11 @@ export const api = {
 
   // Drivers & Sync
   getDrivers: async () => {
+    if (useSb()) {
+      return sbGetDrivers();
+    }
     const [drivers, subsMap] = await Promise.all([
-      useSb() ? sbGetDrivers() : request<Driver[]>('/api/drivers'),
+      request<Driver[]>('/api/drivers'),
       request<Record<string, DriverSubscription>>('/api/driver-subscriptions').catch(() => ({} as Record<string, DriverSubscription>)),
     ]);
     return drivers.map((d) => ({
@@ -391,32 +400,44 @@ export const api = {
     ),
 
   // Billing Management: Subscription Plans & Driver Subscriptions
-  getSubscriptionPlans: () => request<SubscriptionPlan[]>('/api/subscription-plans'),
+  getSubscriptionPlans: () =>
+    useSb() ? sbGetSubscriptionPlans() : request<SubscriptionPlan[]>('/api/subscription-plans'),
   createSubscriptionPlan: (payload: Partial<SubscriptionPlan>) =>
-    request<SubscriptionPlan>('/api/subscription-plans', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    useSb()
+      ? sbCreateSubscriptionPlan(payload)
+      : request<SubscriptionPlan>('/api/subscription-plans', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
   updateSubscriptionPlan: (id: string, payload: Partial<SubscriptionPlan>) =>
-    request<SubscriptionPlan>(`/api/subscription-plans/${id}`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
-  deleteSubscriptionPlan: (id: string) =>
-    request<{ ok: boolean }>(`/api/subscription-plans/${id}`, {
+    useSb()
+      ? sbUpdateSubscriptionPlan(id, payload)
+      : request<SubscriptionPlan>(`/api/subscription-plans/${id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        }),
+  deleteSubscriptionPlan: async (id: string) => {
+    if (useSb()) {
+      await sbDeleteSubscriptionPlan(id);
+      return { ok: true };
+    }
+    return request<{ ok: boolean }>(`/api/subscription-plans/${id}`, {
       method: 'DELETE',
-    }),
+    });
+  },
   assignDriverSubscription: (
     driverId: string,
     payload: { subscription: DriverSubscription | null; mobileNumber?: string }
   ) =>
-    request<{ ok: boolean; subscription: DriverSubscription | null }>(
-      `/api/drivers/${driverId}/subscription`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
+    useSb()
+      ? sbAssignDriverSubscription(driverId, payload.subscription)
+      : request<{ ok: boolean; subscription: DriverSubscription | null }>(
+          `/api/drivers/${driverId}/subscription`,
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        ),
   updateDriverSubscriptionPayment: (
     driverId: string,
     payload: {
@@ -426,11 +447,13 @@ export const api = {
       transactionRef?: string;
     }
   ) =>
-    request<{ ok: boolean; subscription: DriverSubscription | null }>(
-      `/api/drivers/${driverId}/subscription/payment`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
+    useSb()
+      ? sbUpdateDriverSubscriptionPayment(driverId, payload)
+      : request<{ ok: boolean; subscription: DriverSubscription | null }>(
+          `/api/drivers/${driverId}/subscription/payment`,
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        ),
 };

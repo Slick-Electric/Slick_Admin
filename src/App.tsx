@@ -16,6 +16,7 @@ import type {
   ComponentAssignment,
   DepositSettings,
   Driver,
+  SubscriptionPlan,
   Vehicle,
 } from './types';
 import { api } from './services/api';
@@ -23,6 +24,7 @@ import { isSupabaseConfigured } from './lib/supabase';
 import { SupabaseSchemaMissingError } from './services/supabaseRepository';
 import schemaSql from '../supabase/migrations/001_slick_admin_schema.sql?raw';
 import upgradeSql from '../supabase/migrations/002_email_and_deposit.sql?raw';
+import billingSql from '../supabase/migrations/003_billing_and_subscriptions.sql?raw';
 import { DashboardView } from './components/dashboard/DashboardView';
 import {
   VehicleManagementTab,
@@ -63,6 +65,7 @@ export function App() {
   const [batteries, setBatteries] = useState<Battery[]>([]);
   const [assignments, setAssignments] = useState<ComponentAssignment[]>([]);
   const [drivers, setDrivers] = useState<Driver[]>([]);
+  const [subscriptionPlans, setSubscriptionPlans] = useState<SubscriptionPlan[]>([]);
   const [depositSettings, setDepositSettings] = useState<DepositSettings>({
     id: 'default',
     fixedAmountInr: 5000,
@@ -81,13 +84,14 @@ export function App() {
     try {
       setApiError(null);
       setSchemaMissing(false);
-      const [v, c, b, a, d, dep] = await Promise.all([
+      const [v, c, b, a, d, dep, plans] = await Promise.all([
         api.getVehicles(),
         api.getChargers(),
         api.getBatteries(),
         api.getAssignments(),
         api.getDrivers(),
         api.getDepositSettings(),
+        api.getSubscriptionPlans().catch(() => [] as SubscriptionPlan[]),
       ]);
       setVehicles(v);
       setChargers(c);
@@ -95,6 +99,7 @@ export function App() {
       setAssignments(a);
       setDrivers(d);
       setDepositSettings(dep);
+      setSubscriptionPlans(plans);
     } catch (err) {
       if (err instanceof SupabaseSchemaMissingError) {
         setSchemaMissing(true);
@@ -139,9 +144,15 @@ export function App() {
     },
     {
       key: 'deposits',
-      label: 'Fixed Deposit',
+      label: 'Billing',
       icon: <IndianRupee className="w-4 h-4" />,
-      badge: drivers.filter((d) => (d.depositStatus || 'Pending') === 'Pending').length || undefined,
+      badge:
+        drivers.filter(
+          (d) =>
+            (d.depositStatus || 'Pending') === 'Pending' ||
+            d.subscription?.paymentStatus === 'Pending' ||
+            d.subscription?.paymentStatus === 'Overdue'
+        ).length || undefined,
     },
   ];
 
@@ -282,7 +293,9 @@ export function App() {
               SLICK <span className="bg-[#C8F23A] px-1.5 py-0.5 rounded text-slate-950">ADMIN</span>
             </span>
           </div>
-          <span className="text-xs font-semibold text-slate-500 capitalize">{section}</span>
+          <span className="text-xs font-semibold text-slate-500 capitalize">
+            {section === 'deposits' ? 'Billing' : section}
+          </span>
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
@@ -375,6 +388,7 @@ export function App() {
                   batteries={batteries}
                   chargers={chargers}
                   depositSettings={depositSettings}
+                  subscriptionPlans={subscriptionPlans}
                   initialOnboardingOpen={openDriverOnboarding}
                   onConsumeOnboardingFlag={() => setOpenDriverOnboarding(false)}
                   onRefresh={refreshAll}
@@ -385,6 +399,7 @@ export function App() {
                 <FixedDepositView
                   settings={depositSettings}
                   drivers={drivers}
+                  subscriptionPlans={subscriptionPlans}
                   onRefresh={refreshAll}
                 />
               )}
@@ -438,6 +453,17 @@ export function App() {
                 className="px-4 py-2 rounded-xl bg-[#C8F23A] text-slate-950 text-xs font-bold"
               >
                 {copiedSql ? 'Copied Upgrade SQL ✓' : 'Copy Upgrade SQL (002)'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(billingSql);
+                  setCopiedSql(true);
+                  setTimeout(() => setCopiedSql(false), 2500);
+                }}
+                className="px-4 py-2 rounded-xl border border-slate-200 bg-white text-slate-900 text-xs font-semibold"
+              >
+                Copy Billing SQL (003)
               </button>
               <button
                 type="button"
