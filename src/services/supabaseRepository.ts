@@ -1,0 +1,1290 @@
+import { getSupabaseClient, SUPABASE_BUCKETS } from '../lib/supabase';
+import type {
+  AssetStatus,
+  Battery,
+  Charger,
+  ComponentAssignment,
+  DepositSettings,
+  DepositStatus,
+  Driver,
+  DriverDocType,
+  DriverDocument,
+  MediaRecord,
+  SyncedDriverPayload,
+  Vehicle,
+} from '../types';
+
+export class SupabaseSchemaMissingError extends Error {
+  constructor(message = 'Supabase tables are not created yet. Run 001_slick_admin_schema.sql in your Supabase SQL Editor.') {
+    super(message);
+    this.name = 'SupabaseSchemaMissingError';
+  }
+}
+
+function assertSupabase() {
+  const sb = getSupabaseClient();
+  if (!sb) throw new Error('Supabase is not configured in .env');
+  return sb;
+}
+
+function handleSbError(error: { code?: string; message: string } | null): void {
+  if (!error) return;
+  if (error.code === 'PGRST205' || error.message.includes('schema cache') || error.message.includes('does not exist')) {
+    throw new SupabaseSchemaMissingError();
+  }
+  throw new Error(error.message);
+}
+
+async function createSignedUrl(bucket: string, storagePath?: string | null): Promise<string | undefined> {
+  if (!storagePath) return undefined;
+  const sb = assertSupabase();
+  const { data, error } = await sb.storage.from(bucket).createSignedUrl(storagePath, 3600);
+  if (error || !data?.signedUrl) return undefined;
+  return data.signedUrl;
+}
+
+async function generateNextCode(table: string, column: string, prefix: string): Promise<string> {
+  const sb = assertSupabase();
+  const { data, error } = await sb
+    .from(table)
+    .select(column)
+    .order('created_at', { ascending: false })
+    .limit(50);
+  handleSbError(error);
+  let maxNum = 0;
+  for (const row of (data || []) as unknown as Record<string, string>[]) {
+    const val = row[column] || '';
+    const m = val.match(/(\d+)$/);
+    if (m) maxNum = Math.max(maxNum, Number(m[1]));
+  }
+  return `${prefix}-${String(maxNum + 1).padStart(4, '0')}`;
+}
+
+function normalizePhone10(raw = ''): string {
+  const digits = raw.replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+}
+
+// ============================================================================
+// MEDIA UPLOAD & DELETE (PRIVATE BUCKETS + SIGNED URLS)
+// ============================================================================
+export async function sbUploadMediaFile(
+  file: File,
+  assetType: 'vehicle' | 'charger' | 'battery' | 'driver',
+  assetId: string,
+  slot: string,
+  onProgress?: (pct: number) => void
+): Promise<MediaRecord> {
+  const sb = assertSupabase();
+  const bucket = SUPABASE_BUCKETS[assetType];
+  const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const storagePath = `${assetId}/${slot}-${Date.now()}-${safeName}`;
+
+  onProgress?.(20);
+  const { error: uploadErr } = await sb.storage.from(bucket).upload(storagePath, file, {
+    contentType: file.type,
+    upsert: false,
+  });
+  if (uploadErr) throw new Error(uploadErr.message);
+  onProgress?.(80);
+
+  const mimeType = file.type || 'application/octet-stream';
+  const mediaType: MediaRecord['mediaType'] = mimeType.startsWith('video/')
+    ? 'video'
+    : mimeType.startsWith('image/')
+    ? 'image'
+    : 'document';
+
+  const signedUrl = await createSignedUrl(bucket, storagePath);
+
+  if (assetType === 'driver') {
+    onProgress?.(100);
+    return {
+      id: `doc-${Date.now()}`,
+      assetType: 'driver',
+      assetId,
+      slot,
+      mediaType,
+      originalFilename: file.name,
+      storagePath,
+      mimeType,
+      fileSizeBytes: file.size,
+      uploadedAt: new Date().toISOString(),
+      url: signedUrl,
+    };
+  }
+
+  // If this is vehicle insurance document, attach to vehicle_insurance
+  if (assetType === 'vehicle' && slot === 'insurance_document') {
+    await sb
+      .from('vehicle_insurance')
+      .update({ document_path: storagePath, document_filename: file.name })
+      .eq('vehicle_id', assetId);
+  }
+
+  const table =
+    assetType === 'vehicle'
+      ? 'vehicle_media'
+      : assetType === 'charger'
+      ? 'charger_media'
+      : 'battery_media';
+  const fkCol =
+    assetType === 'vehicle' ? 'vehicle_id' : assetType === 'charger' ? 'charger_id' : 'battery_id';
+
+  const { data: inserted, error: dbErr } = await sb
+    .from(table)
+    .insert({
+      [fkCol]: assetId,
+      slot,
+      media_type: mediaType,
+      original_filename: file.name,
+      storage_path: storagePath,
+      mime_type: mimeType,
+      file_size_bytes: file.size,
+    })
+    .select('*')
+    .single();
+  handleSbError(dbErr);
+  onProgress?.(100);
+
+  return {
+    id: inserted.id,
+    assetType,
+    assetId,
+    slot: inserted.slot,
+    mediaType: inserted.media_type,
+    originalFilename: inserted.original_filename,
+    storagePath: inserted.storage_path,
+    mimeType: inserted.mime_type,
+    fileSizeBytes: Number(inserted.file_size_bytes || file.size),
+    uploadedAt: inserted.uploaded_at,
+    url: signedUrl,
+  };
+}
+
+export async function sbDeleteMedia(mediaId: string): Promise<void> {
+  const sb = assertSupabase();
+  const configs: Array<{ table: string; bucket: string }> = [
+    { table: 'vehicle_media', bucket: SUPABASE_BUCKETS.vehicle },
+    { table: 'charger_media', bucket: SUPABASE_BUCKETS.charger },
+    { table: 'battery_media', bucket: SUPABASE_BUCKETS.battery },
+  ];
+
+  for (const cfg of configs) {
+    const { data } = await sb.from(cfg.table).select('id, storage_path').eq('id', mediaId).maybeSingle();
+    if (data) {
+      if (data.storage_path) {
+        await sb.storage.from(cfg.bucket).remove([data.storage_path]);
+      }
+      const { error } = await sb.from(cfg.table).delete().eq('id', mediaId);
+      handleSbError(error);
+      return;
+    }
+  }
+}
+
+// ============================================================================
+// VEHICLES
+// ============================================================================
+export async function sbGetVehicles(): Promise<Vehicle[]> {
+  const sb = assertSupabase();
+  const { data: rows, error } = await sb
+    .from('vehicles')
+    .select('*, vehicle_gps(*), vehicle_insurance(*), vehicle_media(*)')
+    .order('created_at', { ascending: false });
+  handleSbError(error);
+
+  const result: Vehicle[] = [];
+  for (const r of rows || []) {
+    const gpsRow = Array.isArray(r.vehicle_gps) ? r.vehicle_gps[0] : r.vehicle_gps;
+    const insRow = Array.isArray(r.vehicle_insurance) ? r.vehicle_insurance[0] : r.vehicle_insurance;
+    const mediaRows = (r.vehicle_media || []) as Array<Record<string, unknown>>;
+
+    const media: MediaRecord[] = [];
+    for (const m of mediaRows) {
+      if (m.slot === 'insurance_document') continue;
+      media.push({
+        id: String(m.id),
+        assetType: 'vehicle',
+        assetId: r.id,
+        slot: String(m.slot),
+        mediaType: m.media_type as MediaRecord['mediaType'],
+        originalFilename: String(m.original_filename),
+        storagePath: String(m.storage_path),
+        mimeType: String(m.mime_type || ''),
+        fileSizeBytes: Number(m.file_size_bytes || 0),
+        uploadedAt: String(m.uploaded_at || r.created_at),
+        url: await createSignedUrl(SUPABASE_BUCKETS.vehicle, String(m.storage_path)),
+      });
+    }
+
+    let insDocUrl: string | undefined;
+    if (insRow?.document_path) {
+      insDocUrl = await createSignedUrl(SUPABASE_BUCKETS.vehicle, insRow.document_path);
+    }
+
+    result.push({
+      id: r.id,
+      slickVehicleId: r.slick_vehicle_id,
+      registrationNumber: r.registration_number,
+      chassisNumber: r.chassis_number,
+      engineNumber: r.engine_number,
+      brand: r.brand,
+      model: r.model,
+      variant: r.variant || '',
+      manufacturingYear: r.manufacturing_year,
+      colour: r.colour || '',
+      fuelType: r.fuel_type || 'Petrol',
+      engineCapacityCc: r.engine_capacity_cc ?? undefined,
+      isGpsInstalled: r.is_gps_installed,
+      gps: gpsRow
+        ? {
+            gpsBrand: gpsRow.gps_brand || '',
+            deviceImei: gpsRow.device_imei || '',
+            simNumber: gpsRow.sim_number || '',
+            installationDate: gpsRow.installation_date || '',
+          }
+        : undefined,
+      hasInsurance: r.has_insurance,
+      insurance: insRow
+        ? {
+            provider: insRow.provider || '',
+            policyNumber: insRow.policy_number || '',
+            insuranceType: insRow.insurance_type || '',
+            policyStartDate: insRow.policy_start_date || '',
+            policyExpiryDate: insRow.policy_expiry_date || '',
+            documentPath: insRow.document_path || undefined,
+            documentFilename: insRow.document_filename || undefined,
+            documentUrl: insDocUrl,
+          }
+        : undefined,
+      purchaseDate: r.purchase_date,
+      currentOdometerKm: Number(r.current_odometer_km || 0),
+      lastServiceDate: r.last_service_date || '',
+      pucCertificateNumber: r.puc_certificate_number || '',
+      pucExpiryDate: r.puc_expiry_date || '',
+      additionalNotes: r.additional_notes || '',
+      status: r.status as AssetStatus,
+      media,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    });
+  }
+  return result;
+}
+
+export async function sbCreateVehicle(payload: Partial<Vehicle>): Promise<Vehicle> {
+  const sb = assertSupabase();
+  const slickVehicleId = await generateNextCode('vehicles', 'slick_vehicle_id', 'SLK-VEH');
+  const { data: v, error } = await sb
+    .from('vehicles')
+    .insert({
+      slick_vehicle_id: slickVehicleId,
+      registration_number: String(payload.registrationNumber || '').toUpperCase(),
+      chassis_number: String(payload.chassisNumber || '').toUpperCase(),
+      engine_number: String(payload.engineNumber || '').toUpperCase(),
+      brand: payload.brand,
+      model: payload.model,
+      variant: payload.variant || null,
+      manufacturing_year: Number(payload.manufacturingYear),
+      colour: payload.colour || null,
+      fuel_type: payload.fuelType || 'Petrol',
+      engine_capacity_cc: payload.engineCapacityCc || null,
+      is_gps_installed: Boolean(payload.isGpsInstalled),
+      has_insurance: Boolean(payload.hasInsurance),
+      purchase_date: payload.purchaseDate,
+      current_odometer_km: Number(payload.currentOdometerKm || 0),
+      last_service_date: payload.lastServiceDate || null,
+      puc_certificate_number: payload.pucCertificateNumber || null,
+      puc_expiry_date: payload.pucExpiryDate || null,
+      additional_notes: payload.additionalNotes || null,
+      status: 'Available',
+    })
+    .select('*')
+    .single();
+  handleSbError(error);
+
+  if (payload.isGpsInstalled && payload.gps) {
+    await sb.from('vehicle_gps').insert({
+      vehicle_id: v.id,
+      gps_brand: payload.gps.gpsBrand || null,
+      device_imei: payload.gps.deviceImei || null,
+      sim_number: payload.gps.simNumber || null,
+      installation_date: payload.gps.installationDate || null,
+    });
+  }
+
+  if (payload.hasInsurance && payload.insurance) {
+    await sb.from('vehicle_insurance').insert({
+      vehicle_id: v.id,
+      provider: payload.insurance.provider || null,
+      policy_number: payload.insurance.policyNumber || null,
+      insurance_type: payload.insurance.insuranceType || null,
+      policy_start_date: payload.insurance.policyStartDate || null,
+      policy_expiry_date: payload.insurance.policyExpiryDate || null,
+    });
+  }
+
+  const all = await sbGetVehicles();
+  return all.find((item) => item.id === v.id)!;
+}
+
+export async function sbUpdateVehicle(id: string, payload: Partial<Vehicle>): Promise<Vehicle> {
+  const sb = assertSupabase();
+  const { error } = await sb
+    .from('vehicles')
+    .update({
+      registration_number: payload.registrationNumber?.toUpperCase(),
+      chassis_number: payload.chassisNumber?.toUpperCase(),
+      engine_number: payload.engineNumber?.toUpperCase(),
+      brand: payload.brand,
+      model: payload.model,
+      variant: payload.variant || null,
+      manufacturing_year: payload.manufacturingYear ? Number(payload.manufacturingYear) : undefined,
+      colour: payload.colour || null,
+      fuel_type: payload.fuelType,
+      engine_capacity_cc: payload.engineCapacityCc ?? null,
+      is_gps_installed: payload.isGpsInstalled,
+      has_insurance: payload.hasInsurance,
+      purchase_date: payload.purchaseDate,
+      current_odometer_km:
+        payload.currentOdometerKm !== undefined ? Number(payload.currentOdometerKm) : undefined,
+      last_service_date: payload.lastServiceDate || null,
+      puc_certificate_number: payload.pucCertificateNumber || null,
+      puc_expiry_date: payload.pucExpiryDate || null,
+      additional_notes: payload.additionalNotes || null,
+      status: payload.status,
+    })
+    .eq('id', id);
+  handleSbError(error);
+
+  if (payload.isGpsInstalled && payload.gps) {
+    await sb.from('vehicle_gps').upsert(
+      {
+        vehicle_id: id,
+        gps_brand: payload.gps.gpsBrand || null,
+        device_imei: payload.gps.deviceImei || null,
+        sim_number: payload.gps.simNumber || null,
+        installation_date: payload.gps.installationDate || null,
+      },
+      { onConflict: 'vehicle_id' }
+    );
+  } else if (payload.isGpsInstalled === false) {
+    await sb.from('vehicle_gps').delete().eq('vehicle_id', id);
+  }
+
+  if (payload.hasInsurance && payload.insurance) {
+    await sb.from('vehicle_insurance').upsert(
+      {
+        vehicle_id: id,
+        provider: payload.insurance.provider || null,
+        policy_number: payload.insurance.policyNumber || null,
+        insurance_type: payload.insurance.insuranceType || null,
+        policy_start_date: payload.insurance.policyStartDate || null,
+        policy_expiry_date: payload.insurance.policyExpiryDate || null,
+      },
+      { onConflict: 'vehicle_id' }
+    );
+  } else if (payload.hasInsurance === false) {
+    await sb.from('vehicle_insurance').delete().eq('vehicle_id', id);
+  }
+
+  const all = await sbGetVehicles();
+  return all.find((item) => item.id === id)!;
+}
+
+export async function sbDeleteVehicle(id: string): Promise<void> {
+  const sb = assertSupabase();
+  // Safely unlink active battery & charger assignments before deleting vehicle
+  const { data: batAsgs } = await sb
+    .from('battery_assignments')
+    .select('id, battery_id')
+    .eq('vehicle_id', id)
+    .eq('assignment_status', 'Active');
+  for (const a of batAsgs || []) {
+    await sb
+      .from('battery_assignments')
+      .update({ assignment_status: 'Removed', removal_date: new Date().toISOString() })
+      .eq('id', a.id);
+    await sb.from('batteries').update({ status: 'Available' }).eq('id', a.battery_id);
+  }
+
+  const { data: chgAsgs } = await sb
+    .from('charger_assignments')
+    .select('id, charger_id')
+    .eq('vehicle_id', id)
+    .eq('assignment_status', 'Active');
+  for (const a of chgAsgs || []) {
+    await sb
+      .from('charger_assignments')
+      .update({ assignment_status: 'Removed', removal_date: new Date().toISOString() })
+      .eq('id', a.id);
+    await sb.from('chargers').update({ status: 'Available' }).eq('id', a.charger_id);
+  }
+
+  // Delete vehicle media from storage
+  const { data: med } = await sb.from('vehicle_media').select('storage_path').eq('vehicle_id', id);
+  const paths = (med || []).map((m) => m.storage_path).filter(Boolean);
+  if (paths.length > 0) await sb.storage.from(SUPABASE_BUCKETS.vehicle).remove(paths);
+
+  const { error } = await sb.from('vehicles').delete().eq('id', id);
+  handleSbError(error);
+}
+
+// ============================================================================
+// CHARGERS
+// ============================================================================
+export async function sbGetChargers(): Promise<Charger[]> {
+  const sb = assertSupabase();
+  const { data: rows, error } = await sb
+    .from('chargers')
+    .select('*, charger_media(*)')
+    .order('created_at', { ascending: false });
+  handleSbError(error);
+
+  const result: Charger[] = [];
+  for (const r of rows || []) {
+    const media: MediaRecord[] = [];
+    for (const m of (r.charger_media || []) as Array<Record<string, unknown>>) {
+      media.push({
+        id: String(m.id),
+        assetType: 'charger',
+        assetId: r.id,
+        slot: String(m.slot),
+        mediaType: m.media_type as MediaRecord['mediaType'],
+        originalFilename: String(m.original_filename),
+        storagePath: String(m.storage_path),
+        mimeType: String(m.mime_type || ''),
+        fileSizeBytes: Number(m.file_size_bytes || 0),
+        uploadedAt: String(m.uploaded_at || r.created_at),
+        url: await createSignedUrl(SUPABASE_BUCKETS.charger, String(m.storage_path)),
+      });
+    }
+    result.push({
+      id: r.id,
+      slickChargerId: r.slick_charger_id,
+      brand: r.brand,
+      model: r.model,
+      serialNumber: r.serial_number,
+      identificationNumber: r.identification_number || '',
+      outputVoltage: r.output_voltage || '',
+      outputCurrent: r.output_current || '',
+      wattage: r.wattage || '',
+      purchaseDate: r.purchase_date || '',
+      warrantyExpiryDate: r.warranty_expiry_date || '',
+      additionalNotes: r.additional_notes || '',
+      status: r.status as AssetStatus,
+      media,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    });
+  }
+  return result;
+}
+
+export async function sbCreateCharger(payload: Partial<Charger>): Promise<Charger> {
+  const sb = assertSupabase();
+  const slickChargerId = await generateNextCode('chargers', 'slick_charger_id', 'SLK-CHG');
+  const { data: c, error } = await sb
+    .from('chargers')
+    .insert({
+      slick_charger_id: slickChargerId,
+      brand: payload.brand,
+      model: payload.model,
+      serial_number: String(payload.serialNumber || '').toUpperCase(),
+      identification_number: payload.identificationNumber ? payload.identificationNumber.toUpperCase() : null,
+      output_voltage: payload.outputVoltage || null,
+      output_current: payload.outputCurrent || null,
+      wattage: payload.wattage || null,
+      purchase_date: payload.purchaseDate || null,
+      warranty_expiry_date: payload.warrantyExpiryDate || null,
+      additional_notes: payload.additionalNotes || null,
+      status: 'Available',
+    })
+    .select('*')
+    .single();
+  handleSbError(error);
+  const all = await sbGetChargers();
+  return all.find((item) => item.id === c.id)!;
+}
+
+export async function sbUpdateCharger(id: string, payload: Partial<Charger>): Promise<Charger> {
+  const sb = assertSupabase();
+  const { error } = await sb
+    .from('chargers')
+    .update({
+      brand: payload.brand,
+      model: payload.model,
+      serial_number: payload.serialNumber?.toUpperCase(),
+      identification_number: payload.identificationNumber ? payload.identificationNumber.toUpperCase() : null,
+      output_voltage: payload.outputVoltage || null,
+      output_current: payload.outputCurrent || null,
+      wattage: payload.wattage || null,
+      purchase_date: payload.purchaseDate || null,
+      warranty_expiry_date: payload.warrantyExpiryDate || null,
+      additional_notes: payload.additionalNotes || null,
+      status: payload.status,
+    })
+    .eq('id', id);
+  handleSbError(error);
+  const all = await sbGetChargers();
+  return all.find((item) => item.id === id)!;
+}
+
+export async function sbDeleteCharger(id: string): Promise<void> {
+  const sb = assertSupabase();
+  const { data: med } = await sb.from('charger_media').select('storage_path').eq('charger_id', id);
+  const paths = (med || []).map((m) => m.storage_path).filter(Boolean);
+  if (paths.length > 0) await sb.storage.from(SUPABASE_BUCKETS.charger).remove(paths);
+  const { error } = await sb.from('chargers').delete().eq('id', id);
+  handleSbError(error);
+}
+
+// ============================================================================
+// BATTERIES
+// ============================================================================
+export async function sbGetBatteries(): Promise<Battery[]> {
+  const sb = assertSupabase();
+  const { data: rows, error } = await sb
+    .from('batteries')
+    .select('*, battery_media(*)')
+    .order('created_at', { ascending: false });
+  handleSbError(error);
+
+  const result: Battery[] = [];
+  for (const r of rows || []) {
+    const media: MediaRecord[] = [];
+    for (const m of (r.battery_media || []) as Array<Record<string, unknown>>) {
+      media.push({
+        id: String(m.id),
+        assetType: 'battery',
+        assetId: r.id,
+        slot: String(m.slot),
+        mediaType: m.media_type as MediaRecord['mediaType'],
+        originalFilename: String(m.original_filename),
+        storagePath: String(m.storage_path),
+        mimeType: String(m.mime_type || ''),
+        fileSizeBytes: Number(m.file_size_bytes || 0),
+        uploadedAt: String(m.uploaded_at || r.created_at),
+        url: await createSignedUrl(SUPABASE_BUCKETS.battery, String(m.storage_path)),
+      });
+    }
+    result.push({
+      id: r.id,
+      slickBatteryId: r.slick_battery_id,
+      brand: r.brand,
+      model: r.model,
+      serialNumber: r.serial_number,
+      identificationNumber: r.identification_number || '',
+      bmsMacAddress: r.bms_mac_address || '',
+      voltage: r.voltage || '',
+      capacityAh: r.capacity_ah || '',
+      chemistry: r.chemistry || '',
+      manufacturingDate: r.manufacturing_date || '',
+      purchaseDate: r.purchase_date || '',
+      warrantyExpiryDate: r.warranty_expiry_date || '',
+      additionalNotes: r.additional_notes || '',
+      status: r.status as AssetStatus,
+      media,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    });
+  }
+  return result;
+}
+
+export async function sbCreateBattery(payload: Partial<Battery>): Promise<Battery> {
+  const sb = assertSupabase();
+  const slickBatteryId = await generateNextCode('batteries', 'slick_battery_id', 'SLK-BAT');
+  const { data: b, error } = await sb
+    .from('batteries')
+    .insert({
+      slick_battery_id: slickBatteryId,
+      brand: payload.brand,
+      model: payload.model,
+      serial_number: String(payload.serialNumber || '').toUpperCase(),
+      identification_number: payload.identificationNumber ? payload.identificationNumber.toUpperCase() : null,
+      bms_mac_address: payload.bmsMacAddress ? payload.bmsMacAddress.toUpperCase() : null,
+      voltage: payload.voltage || null,
+      capacity_ah: payload.capacityAh || null,
+      chemistry: payload.chemistry || null,
+      manufacturing_date: payload.manufacturingDate || null,
+      purchase_date: payload.purchaseDate || null,
+      warranty_expiry_date: payload.warrantyExpiryDate || null,
+      additional_notes: payload.additionalNotes || null,
+      status: 'Available',
+    })
+    .select('*')
+    .single();
+  handleSbError(error);
+  const all = await sbGetBatteries();
+  return all.find((item) => item.id === b.id)!;
+}
+
+export async function sbUpdateBattery(id: string, payload: Partial<Battery>): Promise<Battery> {
+  const sb = assertSupabase();
+  const { error } = await sb
+    .from('batteries')
+    .update({
+      brand: payload.brand,
+      model: payload.model,
+      serial_number: payload.serialNumber?.toUpperCase(),
+      identification_number: payload.identificationNumber ? payload.identificationNumber.toUpperCase() : null,
+      bms_mac_address: payload.bmsMacAddress ? payload.bmsMacAddress.toUpperCase() : null,
+      voltage: payload.voltage || null,
+      capacity_ah: payload.capacityAh || null,
+      chemistry: payload.chemistry || null,
+      manufacturing_date: payload.manufacturingDate || null,
+      purchase_date: payload.purchaseDate || null,
+      warranty_expiry_date: payload.warrantyExpiryDate || null,
+      additional_notes: payload.additionalNotes || null,
+      status: payload.status,
+    })
+    .eq('id', id);
+  handleSbError(error);
+  const all = await sbGetBatteries();
+  return all.find((item) => item.id === id)!;
+}
+
+export async function sbDeleteBattery(id: string): Promise<void> {
+  const sb = assertSupabase();
+  const { data: med } = await sb.from('battery_media').select('storage_path').eq('battery_id', id);
+  const paths = (med || []).map((m) => m.storage_path).filter(Boolean);
+  if (paths.length > 0) await sb.storage.from(SUPABASE_BUCKETS.battery).remove(paths);
+  const { error } = await sb.from('batteries').delete().eq('id', id);
+  handleSbError(error);
+}
+
+// ============================================================================
+// COMPONENT ASSIGNMENTS
+// ============================================================================
+export async function sbGetAssignments(): Promise<ComponentAssignment[]> {
+  const sb = assertSupabase();
+  const [{ data: batRows, error: e1 }, { data: chgRows, error: e2 }] = await Promise.all([
+    sb.from('battery_assignments').select('*').order('created_at', { ascending: false }),
+    sb.from('charger_assignments').select('*').order('created_at', { ascending: false }),
+  ]);
+  handleSbError(e1);
+  handleSbError(e2);
+
+  const list: ComponentAssignment[] = [
+    ...(batRows || []).map((r) => ({
+      id: r.id,
+      componentType: 'battery' as const,
+      componentId: r.battery_id,
+      vehicleId: r.vehicle_id,
+      previousVehicleId: r.previous_vehicle_id || undefined,
+      assignmentDate: r.assignment_date,
+      replacementDate: r.replacement_date || undefined,
+      removalDate: r.removal_date || undefined,
+      assignmentStatus: r.assignment_status,
+      notes: r.notes || undefined,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    })),
+    ...(chgRows || []).map((r) => ({
+      id: r.id,
+      componentType: 'charger' as const,
+      componentId: r.charger_id,
+      vehicleId: r.vehicle_id,
+      previousVehicleId: r.previous_vehicle_id || undefined,
+      assignmentDate: r.assignment_date,
+      replacementDate: r.replacement_date || undefined,
+      removalDate: r.removal_date || undefined,
+      assignmentStatus: r.assignment_status,
+      notes: r.notes || undefined,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    })),
+  ];
+
+  list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  return list;
+}
+
+export async function sbAssignComponent(payload: {
+  componentType: 'battery' | 'charger';
+  componentId: string;
+  vehicleId: string;
+  notes?: string;
+}): Promise<ComponentAssignment> {
+  const sb = assertSupabase();
+  const isBat = payload.componentType === 'battery';
+  const asgTable = isBat ? 'battery_assignments' : 'charger_assignments';
+  const compTable = isBat ? 'batteries' : 'chargers';
+  const fkCol = isBat ? 'battery_id' : 'charger_id';
+  const now = new Date().toISOString();
+
+  // Close previous active assignment for this component
+  const { data: prevCompAsg } = await sb
+    .from(asgTable)
+    .select('id, vehicle_id')
+    .eq(fkCol, payload.componentId)
+    .eq('assignment_status', 'Active')
+    .maybeSingle();
+
+  if (prevCompAsg) {
+    await sb
+      .from(asgTable)
+      .update({ assignment_status: 'Replaced', replacement_date: now })
+      .eq('id', prevCompAsg.id);
+  }
+
+  // Close previous active component on this vehicle
+  const { data: prevVehAsg } = await sb
+    .from(asgTable)
+    .select(`id, ${fkCol}`)
+    .eq('vehicle_id', payload.vehicleId)
+    .eq('assignment_status', 'Active')
+    .neq(fkCol, payload.componentId)
+    .maybeSingle();
+
+  if (prevVehAsg) {
+    await sb
+      .from(asgTable)
+      .update({ assignment_status: 'Replaced', replacement_date: now })
+      .eq('id', prevVehAsg.id);
+    const oldCompId = (prevVehAsg as unknown as Record<string, string>)[fkCol];
+    if (oldCompId) await sb.from(compTable).update({ status: 'Available' }).eq('id', oldCompId);
+  }
+
+  const { data: created, error } = await sb
+    .from(asgTable)
+    .insert({
+      [fkCol]: payload.componentId,
+      vehicle_id: payload.vehicleId,
+      previous_vehicle_id: prevCompAsg?.vehicle_id || null,
+      assignment_date: now,
+      assignment_status: 'Active',
+      notes: payload.notes || null,
+    })
+    .select('*')
+    .single();
+  handleSbError(error);
+
+  await sb.from(compTable).update({ status: 'Assigned' }).eq('id', payload.componentId);
+
+  // Sync driver assigned to this vehicle
+  await sb
+    .from('drivers')
+    .update(
+      isBat
+        ? { assigned_battery_id: payload.componentId, last_app_sync_at: now }
+        : { assigned_charger_id: payload.componentId, last_app_sync_at: now }
+    )
+    .eq('assigned_vehicle_id', payload.vehicleId);
+
+  return {
+    id: created.id,
+    componentType: payload.componentType,
+    componentId: payload.componentId,
+    vehicleId: created.vehicle_id,
+    previousVehicleId: created.previous_vehicle_id || undefined,
+    assignmentDate: created.assignment_date,
+    assignmentStatus: created.assignment_status,
+    notes: created.notes || undefined,
+    createdAt: created.created_at,
+    updatedAt: created.updated_at,
+  };
+}
+
+export async function sbRemoveComponent(payload: {
+  componentType: 'battery' | 'charger';
+  componentId: string;
+  vehicleId?: string;
+}): Promise<void> {
+  const sb = assertSupabase();
+  const isBat = payload.componentType === 'battery';
+  const asgTable = isBat ? 'battery_assignments' : 'charger_assignments';
+  const compTable = isBat ? 'batteries' : 'chargers';
+  const fkCol = isBat ? 'battery_id' : 'charger_id';
+  const now = new Date().toISOString();
+
+  let q = sb
+    .from(asgTable)
+    .update({ assignment_status: 'Removed', removal_date: now })
+    .eq(fkCol, payload.componentId)
+    .eq('assignment_status', 'Active');
+  if (payload.vehicleId) q = q.eq('vehicle_id', payload.vehicleId);
+  await q;
+
+  await sb.from(compTable).update({ status: 'Available' }).eq('id', payload.componentId);
+  await sb
+    .from('drivers')
+    .update(isBat ? { assigned_battery_id: null, last_app_sync_at: now } : { assigned_charger_id: null, last_app_sync_at: now })
+    .eq(isBat ? 'assigned_battery_id' : 'assigned_charger_id', payload.componentId);
+}
+
+// ============================================================================
+// DRIVERS & JBD SMART BMS SYNC
+// ============================================================================
+const DOC_TYPES: DriverDocType[] = [
+  'aadhaar_card',
+  'pan_card',
+  'address_proof',
+  'driving_licence',
+  'profile_selfie',
+  'delivery_company_id',
+];
+
+async function hydrateDriverRow(r: Record<string, unknown>): Promise<Driver> {
+  const docRows = (r.driver_documents || []) as Array<Record<string, unknown>>;
+  const documents = {} as Record<DriverDocType, DriverDocument>;
+
+  for (const dt of DOC_TYPES) {
+    const found = docRows.find((d) => d.doc_type === dt);
+    const sp = found?.storage_path ? String(found.storage_path) : undefined;
+    documents[dt] = {
+      id: found ? String(found.id) : `doc-${dt}`,
+      driverId: String(r.id),
+      docType: dt,
+      originalFilename: found?.original_filename ? String(found.original_filename) : undefined,
+      storagePath: sp,
+      mimeType: found?.mime_type ? String(found.mime_type) : undefined,
+      fileSizeBytes: found?.file_size_bytes ? Number(found.file_size_bytes) : undefined,
+      url: sp ? await createSignedUrl(SUPABASE_BUCKETS.driver, sp) : undefined,
+      verificationStatus: (found?.verification_status as DriverDocument['verificationStatus']) || 'Not Uploaded',
+      rejectionReason: found?.rejection_reason ? String(found.rejection_reason) : undefined,
+      uploadedAt: found?.uploaded_at ? String(found.uploaded_at) : undefined,
+    };
+  }
+
+  const profilePhotoPath = r.profile_photo_path ? String(r.profile_photo_path) : undefined;
+  const profilePhotoUrl = profilePhotoPath
+    ? await createSignedUrl(SUPABASE_BUCKETS.driver, profilePhotoPath)
+    : undefined;
+
+  return {
+    id: String(r.id),
+    slickDriverId: String(r.slick_driver_id),
+    applicationId: String(r.application_id),
+    fullName: String(r.full_name),
+    mobileNumber: String(r.mobile_number),
+    otpVerified: Boolean(r.otp_verified),
+    email: r.email ? String(r.email) : '',
+    emailVerified: Boolean(r.email_verified),
+    alternateMobile: r.alternate_mobile ? String(r.alternate_mobile) : '',
+    dateOfBirth: r.date_of_birth ? String(r.date_of_birth) : '',
+    gender: (r.gender as Driver['gender']) || '',
+    profilePhotoPath,
+    profilePhotoUrl,
+    residentialAddress: r.residential_address ? String(r.residential_address) : '',
+    pinCode: r.pin_code ? String(r.pin_code) : '',
+    state: r.state ? String(r.state) : '',
+    city: r.city ? String(r.city) : '',
+    emergencyContactName: r.emergency_contact_name ? String(r.emergency_contact_name) : '',
+    emergencyContactNumber: r.emergency_contact_number ? String(r.emergency_contact_number) : '',
+    currentlyWorking: (r.currently_working as Driver['currentlyWorking']) || 'Yes',
+    deliveryCompany: r.delivery_company ? String(r.delivery_company) : '',
+    otherCompanyName: r.other_company_name ? String(r.other_company_name) : '',
+    employeePartnerId: r.employee_partner_id ? String(r.employee_partner_id) : '',
+    employmentType: (r.employment_type as Driver['employmentType']) || '',
+    jobRole: (r.job_role as Driver['jobRole']) || '',
+    workingSince: r.working_since ? String(r.working_since) : '',
+    totalDeliveryExperience: r.total_delivery_experience ? String(r.total_delivery_experience) : '',
+    workingPinCode: r.working_pin_code ? String(r.working_pin_code) : '',
+    workingState: r.working_state ? String(r.working_state) : '',
+    workingCity: r.working_city ? String(r.working_city) : '',
+    hubName: r.hub_name ? String(r.hub_name) : '',
+    hubBranchId: r.hub_branch_id ? String(r.hub_branch_id) : '',
+    hubAddress: r.hub_address ? String(r.hub_address) : '',
+    workingAreaLocality: r.working_area_locality ? String(r.working_area_locality) : '',
+    preferredDeliveryArea: r.preferred_delivery_area ? String(r.preferred_delivery_area) : '',
+    hubContactNumber: r.hub_contact_number ? String(r.hub_contact_number) : '',
+    deliveryWorkType: (r.delivery_work_type as Driver['deliveryWorkType']) || '',
+    avgDailyDistanceKm: r.avg_daily_distance_km !== null && r.avg_daily_distance_km !== undefined ? Number(r.avg_daily_distance_km) : '',
+    avgWorkingHours: r.avg_working_hours !== null && r.avg_working_hours !== undefined ? Number(r.avg_working_hours) : '',
+    workingDaysPerWeek: r.working_days_per_week !== null && r.working_days_per_week !== undefined ? Number(r.working_days_per_week) : '',
+    preferredShift: (r.preferred_shift as Driver['preferredShift']) || '',
+    drivingExperience: r.driving_experience ? String(r.driving_experience) : '',
+    hasValidDl: Boolean(r.has_valid_dl),
+    dlNumber: r.dl_number ? String(r.dl_number) : '',
+    dlExpiryDate: r.dl_expiry_date ? String(r.dl_expiry_date) : '',
+    currentVehicleType: (r.current_vehicle_type as Driver['currentVehicleType']) || '',
+    documents,
+    acceptedTerms: Boolean(r.accepted_terms),
+    acceptedPrivacy: Boolean(r.accepted_privacy),
+    applicationStatus: r.application_status as Driver['applicationStatus'],
+    depositAmountInr:
+      r.deposit_amount_inr !== null && r.deposit_amount_inr !== undefined
+        ? Number(r.deposit_amount_inr)
+        : 0,
+    depositStatus: (r.deposit_status as DepositStatus) || 'Pending',
+    depositPaymentMethod: r.deposit_payment_method ? String(r.deposit_payment_method) : '',
+    depositTransactionRef: r.deposit_transaction_ref ? String(r.deposit_transaction_ref) : '',
+    depositPaidAt: r.deposit_paid_at ? String(r.deposit_paid_at) : undefined,
+    depositNotes: r.deposit_notes ? String(r.deposit_notes) : '',
+    liveMapUrl: r.live_map_url ? String(r.live_map_url) : '',
+    assignedVehicleId: r.assigned_vehicle_id ? String(r.assigned_vehicle_id) : undefined,
+    assignedBatteryId: r.assigned_battery_id ? String(r.assigned_battery_id) : undefined,
+    assignedChargerId: r.assigned_charger_id ? String(r.assigned_charger_id) : undefined,
+    subscription: (r.subscription as Driver['subscription']) || null,
+    lastAppSyncAt: r.last_app_sync_at ? String(r.last_app_sync_at) : undefined,
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+export async function sbGetDrivers(): Promise<Driver[]> {
+  const sb = assertSupabase();
+  const { data: rows, error } = await sb
+    .from('drivers')
+    .select('*, driver_documents(*)')
+    .order('created_at', { ascending: false });
+  handleSbError(error);
+  const res: Driver[] = [];
+  for (const r of rows || []) {
+    res.push(await hydrateDriverRow(r));
+  }
+  return res;
+}
+
+export async function sbCreateDriver(payload: Partial<Driver>): Promise<Driver> {
+  const sb = assertSupabase();
+  const cleanPhone = normalizePhone10(payload.mobileNumber || '');
+  const formattedPhone = `+91 ${cleanPhone}`;
+  const slickDriverId = await generateNextCode('drivers', 'slick_driver_id', 'SLK-DRV');
+  const applicationId = await generateNextCode('drivers', 'application_id', 'SLK-APP-2026');
+  const now = new Date().toISOString();
+
+  const { data: d, error } = await sb
+    .from('drivers')
+    .insert({
+      slick_driver_id: slickDriverId,
+      application_id: applicationId,
+      full_name: payload.fullName,
+      mobile_number: formattedPhone,
+      otp_verified: Boolean(payload.otpVerified),
+      email: payload.email || null,
+      email_verified: Boolean(payload.emailVerified),
+      alternate_mobile: payload.alternateMobile || null,
+      date_of_birth: payload.dateOfBirth || null,
+      gender: payload.gender || null,
+      profile_photo_path: payload.profilePhotoPath || null,
+      residential_address: payload.residentialAddress || null,
+      pin_code: payload.pinCode || null,
+      state: payload.state || null,
+      city: payload.city || null,
+      emergency_contact_name: payload.emergencyContactName || null,
+      emergency_contact_number: payload.emergencyContactNumber || null,
+      currently_working: payload.currentlyWorking || null,
+      delivery_company: payload.deliveryCompany || null,
+      other_company_name: payload.otherCompanyName || null,
+      employee_partner_id: payload.employeePartnerId || null,
+      employment_type: payload.employmentType || null,
+      job_role: payload.jobRole || null,
+      working_since: payload.workingSince || null,
+      total_delivery_experience: payload.totalDeliveryExperience || null,
+      working_pin_code: payload.workingPinCode || null,
+      working_state: payload.workingState || null,
+      working_city: payload.workingCity || null,
+      hub_name: payload.hubName || null,
+      hub_branch_id: payload.hubBranchId || null,
+      hub_address: payload.hubAddress || null,
+      working_area_locality: payload.workingAreaLocality || null,
+      preferred_delivery_area: payload.preferredDeliveryArea || null,
+      hub_contact_number: payload.hubContactNumber || null,
+      delivery_work_type: payload.deliveryWorkType || null,
+      avg_daily_distance_km: payload.avgDailyDistanceKm === '' ? null : payload.avgDailyDistanceKm ?? null,
+      avg_working_hours: payload.avgWorkingHours === '' ? null : payload.avgWorkingHours ?? null,
+      working_days_per_week: payload.workingDaysPerWeek === '' ? null : payload.workingDaysPerWeek ?? null,
+      preferred_shift: payload.preferredShift || null,
+      driving_experience: payload.drivingExperience || null,
+      has_valid_dl: Boolean(payload.hasValidDl),
+      dl_number: payload.dlNumber || null,
+      dl_expiry_date: payload.dlExpiryDate || null,
+      current_vehicle_type: payload.currentVehicleType || null,
+      accepted_terms: Boolean(payload.acceptedTerms),
+      accepted_privacy: Boolean(payload.acceptedPrivacy),
+      application_status: payload.applicationStatus || 'Registration Completed',
+      deposit_amount_inr: payload.depositAmountInr ?? 5000,
+      deposit_status: payload.depositStatus || 'Pending',
+      live_map_url: payload.liveMapUrl || null,
+      last_app_sync_at: now,
+    })
+    .select('*')
+    .single();
+  handleSbError(error);
+
+  const docRows = DOC_TYPES.map((dt) => {
+    const doc = payload.documents?.[dt];
+    return {
+      driver_id: d.id,
+      doc_type: dt,
+      original_filename: doc?.originalFilename || null,
+      storage_path: doc?.storagePath || null,
+      mime_type: doc?.mimeType || null,
+      file_size_bytes: doc?.fileSizeBytes || null,
+      verification_status: doc?.storagePath ? doc.verificationStatus || 'Uploaded' : 'Not Uploaded',
+      uploaded_at: doc?.storagePath ? doc.uploadedAt || now : null,
+    };
+  });
+  await sb.from('driver_documents').insert(docRows);
+
+  const all = await sbGetDrivers();
+  return all.find((item) => item.id === d.id)!;
+}
+
+export async function sbUpdateDriver(id: string, payload: Partial<Driver>): Promise<Driver> {
+  const sb = assertSupabase();
+  const now = new Date().toISOString();
+
+  const { data: existing } = await sb
+    .from('drivers')
+    .select('assigned_vehicle_id')
+    .eq('id', id)
+    .single();
+
+  const updateFields: Record<string, unknown> = { last_app_sync_at: now };
+  if (payload.applicationStatus !== undefined) updateFields.application_status = payload.applicationStatus;
+  if ('assignedVehicleId' in payload) {
+    updateFields.assigned_vehicle_id = payload.assignedVehicleId || null;
+    if (existing?.assigned_vehicle_id && existing.assigned_vehicle_id !== payload.assignedVehicleId) {
+      await sb.from('vehicles').update({ status: 'Available' }).eq('id', existing.assigned_vehicle_id);
+    }
+    if (payload.assignedVehicleId) {
+      await sb.from('vehicles').update({ status: 'Assigned' }).eq('id', payload.assignedVehicleId);
+    }
+  }
+  if ('assignedBatteryId' in payload) updateFields.assigned_battery_id = payload.assignedBatteryId || null;
+  if ('assignedChargerId' in payload) updateFields.assigned_charger_id = payload.assignedChargerId || null;
+  if (payload.depositAmountInr !== undefined) updateFields.deposit_amount_inr = payload.depositAmountInr;
+  if (payload.depositStatus !== undefined) updateFields.deposit_status = payload.depositStatus;
+  if (payload.depositPaymentMethod !== undefined) updateFields.deposit_payment_method = payload.depositPaymentMethod || null;
+  if (payload.depositTransactionRef !== undefined) updateFields.deposit_transaction_ref = payload.depositTransactionRef || null;
+  if (payload.depositPaidAt !== undefined) updateFields.deposit_paid_at = payload.depositPaidAt || null;
+  if (payload.depositNotes !== undefined) updateFields.deposit_notes = payload.depositNotes || null;
+  if (payload.liveMapUrl !== undefined) updateFields.live_map_url = payload.liveMapUrl || null;
+
+  const { error } = await sb.from('drivers').update(updateFields).eq('id', id);
+  handleSbError(error);
+
+  if (payload.documents) {
+    for (const dt of DOC_TYPES) {
+      const doc = payload.documents[dt];
+      if (!doc) continue;
+      await sb.from('driver_documents').upsert(
+        {
+          driver_id: id,
+          doc_type: dt,
+          original_filename: doc.originalFilename || null,
+          storage_path: doc.storagePath || null,
+          mime_type: doc.mimeType || null,
+          file_size_bytes: doc.fileSizeBytes ?? null,
+          uploaded_at: doc.uploadedAt || null,
+          verification_status: doc.verificationStatus,
+          rejection_reason: doc.rejectionReason || null,
+        },
+        { onConflict: 'driver_id,doc_type' }
+      );
+    }
+  }
+
+  const all = await sbGetDrivers();
+  return all.find((item) => item.id === id)!;
+}
+
+export async function sbDeleteDriver(id: string): Promise<void> {
+  const sb = assertSupabase();
+  const { data: existing } = await sb
+    .from('drivers')
+    .select('assigned_vehicle_id')
+    .eq('id', id)
+    .maybeSingle();
+  if (existing?.assigned_vehicle_id) {
+    await sb.from('vehicles').update({ status: 'Available' }).eq('id', existing.assigned_vehicle_id);
+  }
+  const { error } = await sb.from('drivers').delete().eq('id', id);
+  handleSbError(error);
+}
+
+export async function sbGetSyncedDrivers(): Promise<SyncedDriverPayload[]> {
+  const [drivers, vehicles, batteries, chargers] = await Promise.all([
+    sbGetDrivers(),
+    sbGetVehicles(),
+    sbGetBatteries(),
+    sbGetChargers(),
+  ]);
+  return drivers.map((d) => {
+    const veh = vehicles.find((v) => v.id === d.assignedVehicleId);
+    const bat = batteries.find((b) => b.id === d.assignedBatteryId);
+    const chg = chargers.find((c) => c.id === d.assignedChargerId);
+    const docs = Object.values(d.documents || {});
+    return {
+      found: true,
+      driverId: d.slickDriverId,
+      applicationId: d.applicationId,
+      fullName: d.fullName,
+      mobileNumber: d.mobileNumber,
+      profilePhotoUrl: d.profilePhotoUrl,
+      applicationStatus: d.applicationStatus,
+      deliveryCompany: d.deliveryCompany === 'Other' ? d.otherCompanyName : d.deliveryCompany,
+      workingCity: d.workingCity || d.city,
+      workingState: d.workingState || d.state,
+      hubName: d.hubName,
+      liveMapUrl: d.liveMapUrl,
+      assignedVehicle: veh
+        ? {
+            id: veh.id,
+            slickVehicleId: veh.slickVehicleId,
+            registrationNumber: veh.registrationNumber,
+            brand: veh.brand,
+            model: veh.model,
+            status: veh.status,
+          }
+        : null,
+      assignedBattery: bat
+        ? {
+            id: bat.id,
+            slickBatteryId: bat.slickBatteryId,
+            serialNumber: bat.serialNumber,
+            bmsMacAddress: bat.bmsMacAddress,
+            voltage: bat.voltage,
+            capacityAh: bat.capacityAh,
+          }
+        : null,
+      assignedCharger: chg
+        ? {
+            id: chg.id,
+            slickChargerId: chg.slickChargerId,
+            serialNumber: chg.serialNumber,
+          }
+        : null,
+      kycSummary: {
+        verified: docs.filter((x) => x.verificationStatus === 'Verified').length,
+        uploaded: docs.filter(
+          (x) => x.verificationStatus === 'Uploaded' || x.verificationStatus === 'Under Verification'
+        ).length,
+        pending: docs.filter((x) => x.verificationStatus === 'Not Uploaded').length,
+        rejected: docs.filter((x) => x.verificationStatus === 'Rejected').length,
+        total: docs.length,
+      },
+      updatedAt: d.updatedAt,
+    };
+  });
+}
+
+// ============================================================================
+// FIXED DEPOSIT SETTINGS & DRIVER DEPOSIT UPDATES
+// ============================================================================
+export async function sbGetDepositSettings(): Promise<DepositSettings> {
+  const sb = assertSupabase();
+  const { data, error } = await sb
+    .from('deposit_settings')
+    .select('*')
+    .eq('id', 'default')
+    .maybeSingle();
+  if (error) {
+    // Gracefully fall back to default if upgrade migration 002 hasn't been run yet
+    if (error.code === 'PGRST205' || error.message.includes('schema cache')) {
+      return {
+        id: 'default',
+        fixedAmountInr: 5000,
+        title: 'Slick Electric Security Deposit',
+        upiId: 'slickelectric@okaxis',
+        instructions: 'Refundable security deposit required to assign a fleet vehicle (or skip if approved).',
+        requireBeforeAssignment: true,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    handleSbError(error);
+  }
+  if (!data) {
+    return {
+      id: 'default',
+      fixedAmountInr: 5000,
+      title: 'Slick Electric Security Deposit',
+      upiId: 'slickelectric@okaxis',
+      instructions: 'Refundable security deposit required to assign a fleet vehicle (or skip if approved).',
+      requireBeforeAssignment: true,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+  return {
+    id: data.id,
+    fixedAmountInr: Number(data.fixed_amount_inr),
+    title: data.title,
+    upiId: data.upi_id || '',
+    instructions: data.instructions || '',
+    requireBeforeAssignment: Boolean(data.require_before_assignment),
+    updatedAt: data.updated_at,
+  };
+}
+
+export async function sbUpdateDepositSettings(
+  payload: Partial<DepositSettings>
+): Promise<DepositSettings> {
+  const sb = assertSupabase();
+  const { data, error } = await sb
+    .from('deposit_settings')
+    .upsert(
+      {
+        id: 'default',
+        fixed_amount_inr: Number(payload.fixedAmountInr ?? 5000),
+        title: payload.title || 'Slick Electric Security Deposit',
+        upi_id: payload.upiId || null,
+        instructions: payload.instructions || null,
+        require_before_assignment: payload.requireBeforeAssignment ?? true,
+      },
+      { onConflict: 'id' }
+    )
+    .select('*')
+    .single();
+  handleSbError(error);
+  return {
+    id: data.id,
+    fixedAmountInr: Number(data.fixed_amount_inr),
+    title: data.title,
+    upiId: data.upi_id || '',
+    instructions: data.instructions || '',
+    requireBeforeAssignment: Boolean(data.require_before_assignment),
+    updatedAt: data.updated_at,
+  };
+}
+
+export async function sbUpdateDriverDeposit(
+  driverId: string,
+  payload: {
+    action: 'pay' | 'skip' | 'refund' | 'reset';
+    amountInr?: number;
+    paymentMethod?: string;
+    transactionRef?: string;
+    notes?: string;
+  }
+): Promise<Driver> {
+  const settings = await sbGetDepositSettings();
+  const amount = payload.amountInr ?? settings.fixedAmountInr;
+  const now = new Date().toISOString();
+
+  if (payload.action === 'pay') {
+    return sbUpdateDriver(driverId, {
+      depositAmountInr: amount,
+      depositStatus: 'Paid',
+      depositPaymentMethod: payload.paymentMethod || 'UPI',
+      depositTransactionRef: payload.transactionRef || '',
+      depositPaidAt: now,
+      depositNotes: payload.notes || '',
+    });
+  }
+  if (payload.action === 'skip') {
+    return sbUpdateDriver(driverId, {
+      depositAmountInr: amount,
+      depositStatus: 'Skipped',
+      depositNotes: payload.notes || 'Skipped during onboarding / admin override',
+    });
+  }
+  if (payload.action === 'refund') {
+    return sbUpdateDriver(driverId, {
+      depositStatus: 'Refunded',
+      depositNotes: payload.notes || 'Deposit refunded',
+    });
+  }
+  return sbUpdateDriver(driverId, {
+    depositAmountInr: amount,
+    depositStatus: 'Pending',
+    depositPaymentMethod: '',
+    depositTransactionRef: '',
+    depositPaidAt: '',
+    depositNotes: '',
+  });
+}

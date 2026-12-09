@@ -1,0 +1,2730 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import cors from 'cors';
+import express from 'express';
+import multer from 'multer';
+import nodemailer from 'nodemailer';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 4100);
+const DATA_DIR = path.join(__dirname, 'data');
+const UPLOADS_DIR = path.join(__dirname, 'uploads');
+const DB_FILE = path.join(DATA_DIR, 'db.json');
+const OTP_CONFIG_FILE = path.join(DATA_DIR, 'otp-config.json');
+const EMAIL_CONFIG_FILE = path.join(DATA_DIR, 'email-config.json');
+const ENV_FILE = path.join(__dirname, '..', '.env');
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+function readDotEnvKey(key) {
+  if (process.env[key]) return process.env[key];
+  if (!fs.existsSync(ENV_FILE)) return '';
+  const lines = fs.readFileSync(ENV_FILE, 'utf8').split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) continue;
+    const k = trimmed.slice(0, eqIdx).trim();
+    const v = trimmed.slice(eqIdx + 1).trim();
+    if (k === key) return v;
+  }
+  return '';
+}
+
+function getTwoFactorConfig() {
+  let fileCfg = {};
+  if (fs.existsSync(OTP_CONFIG_FILE)) {
+    try {
+      fileCfg = JSON.parse(fs.readFileSync(OTP_CONFIG_FILE, 'utf8'));
+    } catch {
+      fileCfg = {};
+    }
+  }
+  const apiKey = (fileCfg.apiKey || readDotEnvKey('TWOFACTOR_API_KEY') || '').trim();
+  const templateName = (fileCfg.templateName || readDotEnvKey('TWOFACTOR_TEMPLATE') || '').trim();
+  return { apiKey, templateName };
+}
+
+function getEmailConfig() {
+  let fileCfg = {};
+  if (fs.existsSync(EMAIL_CONFIG_FILE)) {
+    try {
+      fileCfg = JSON.parse(fs.readFileSync(EMAIL_CONFIG_FILE, 'utf8'));
+    } catch {
+      fileCfg = {};
+    }
+  }
+  const fromAddress = (
+    fileCfg.fromAddress ||
+    readDotEnvKey('EMAIL_FROM') ||
+    'Slick Electric <verification@slickelectric.in>'
+  ).trim();
+  const resendApiKey = (fileCfg.resendApiKey || readDotEnvKey('RESEND_API_KEY') || '').trim();
+  const smtpHost = (fileCfg.smtpHost || readDotEnvKey('SMTP_HOST') || '').trim();
+  const smtpPort = Number(fileCfg.smtpPort || readDotEnvKey('SMTP_PORT') || 465);
+  const smtpUser = (fileCfg.smtpUser || readDotEnvKey('SMTP_USER') || '').trim();
+  const smtpPass = (fileCfg.smtpPass || readDotEnvKey('SMTP_PASS') || '').trim();
+  const provider = resendApiKey
+    ? 'resend'
+    : smtpHost && smtpUser && smtpPass
+    ? 'smtp'
+    : 'unconfigured';
+  return { provider, fromAddress, resendApiKey, smtpHost, smtpPort, smtpUser, smtpPass };
+}
+
+function getRazorpayConfig() {
+  const keyId = readDotEnvKey('RAZORPAY_KEY_ID').trim();
+  const keySecret = readDotEnvKey('RAZORPAY_KEY_SECRET').trim();
+  return { keyId, keySecret };
+}
+
+const PAYMENT_LINKS_FILE = path.join(DATA_DIR, 'payment-links.json');
+function readPaymentLinks() {
+  if (!fs.existsSync(PAYMENT_LINKS_FILE)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(PAYMENT_LINKS_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+function writePaymentLinks(map) {
+  fs.writeFileSync(PAYMENT_LINKS_FILE, JSON.stringify(map, null, 2));
+}
+
+async function sendBrandedEmail({ to, subject, html }) {
+  const cfg = getEmailConfig();
+  if (cfg.provider === 'unconfigured') {
+    throw new Error('Email sender is not configured.');
+  }
+  const logoPath = path.join(__dirname, 'assets', 'slick-logo.png');
+  const hasLogo = fs.existsSync(logoPath);
+  const logoBase64 = hasLogo ? fs.readFileSync(logoPath).toString('base64') : '';
+
+  if (cfg.provider === 'resend') {
+    const resendBody = {
+      from: cfg.fromAddress,
+      to: [to],
+      subject,
+      html,
+      ...(hasLogo
+        ? {
+            attachments: [
+              {
+                filename: 'slick-logo.png',
+                content: logoBase64,
+                content_id: 'slick-logo',
+              },
+            ],
+          }
+        : {}),
+    };
+    const rRes = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.resendApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(resendBody),
+    });
+    const rJson = await rRes.json();
+    if (!rRes.ok) {
+      throw new Error(rJson.message || 'Resend rejected email request');
+    }
+    return { fromAddress: cfg.fromAddress, provider: 'resend' };
+  }
+
+  const transporter = nodemailer.createTransport({
+    host: cfg.smtpHost,
+    port: cfg.smtpPort,
+    secure: cfg.smtpPort === 465,
+    auth: { user: cfg.smtpUser, pass: cfg.smtpPass },
+  });
+  await transporter.sendMail({
+    from: cfg.fromAddress,
+    to,
+    subject,
+    html,
+    ...(hasLogo
+      ? {
+          attachments: [
+            {
+              filename: 'slick-logo.png',
+              path: logoPath,
+              cid: 'slick-logo',
+            },
+          ],
+        }
+      : {}),
+  });
+  return { fromAddress: cfg.fromAddress, provider: 'smtp' };
+}
+
+async function markDriverDepositPaidEverywhere({
+  driverId,
+  paymentId,
+  paymentLinkId,
+  amountInr,
+}) {
+  const ts = nowIso();
+  // 1. Update local db.json if driver exists locally
+  const db = readDb();
+  const localDrv = db.drivers.find(
+    (d) => d.id === driverId || (paymentLinkId && d.razorpayPaymentLinkId === paymentLinkId)
+  );
+  if (localDrv) {
+    localDrv.depositStatus = 'Paid';
+    localDrv.depositAmountInr = amountInr ?? localDrv.depositAmountInr ?? db.depositSettings?.fixedAmountInr ?? 5000;
+    localDrv.depositPaymentMethod = 'Razorpay';
+    localDrv.depositTransactionRef = paymentId || paymentLinkId || '';
+    localDrv.depositPaidAt = ts;
+    localDrv.razorpayPaymentLinkId = paymentLinkId || localDrv.razorpayPaymentLinkId;
+    localDrv.updatedAt = ts;
+    localDrv.lastAppSyncAt = ts;
+    writeDb(db);
+  }
+
+  // 2. Update Supabase drivers table via REST if configured
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (sbUrl && sbKey && driverId) {
+    try {
+      await fetch(`${sbUrl}/rest/v1/drivers?id=eq.${encodeURIComponent(driverId)}`, {
+        method: 'PATCH',
+        headers: {
+          apikey: sbKey,
+          Authorization: `Bearer ${sbKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          deposit_status: 'Paid',
+          deposit_amount_inr: amountInr,
+          deposit_payment_method: 'Razorpay',
+          deposit_transaction_ref: paymentId || paymentLinkId || '',
+          deposit_paid_at: ts,
+          last_app_sync_at: ts,
+        }),
+      });
+    } catch {
+      // Ignore network hiccup; local sync handles fallback
+    }
+  }
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function createDefaultSubscriptionPlans(ts) {
+  return [
+    {
+      id: 'plan-weekly-std',
+      name: 'Weekly Standard (Mon–Sat)',
+      frequency: 'weekly',
+      baseAmountInr: 1200,
+      gstEnabled: true,
+      gstPercent: 18,
+      cycleStartDayOfWeek: 1,
+      cycleEndDayOfWeek: 6,
+      gracePeriodHours: 24,
+      penaltyType: 'percentage',
+      penaltyValue: 50,
+      penaltyFrequency: 'one_time',
+      description: 'Weekly rental cycle Monday to Saturday. 24h grace period on Sunday; 50% penalty from Monday onwards if unpaid.',
+      isActive: true,
+      createdAt: ts,
+      updatedAt: ts,
+    },
+    {
+      id: 'plan-daily-flex',
+      name: 'Daily Flex Pass',
+      frequency: 'daily',
+      baseAmountInr: 220,
+      gstEnabled: true,
+      gstPercent: 18,
+      dailyStartTime: '06:00',
+      dailyEndTime: '23:59',
+      gracePeriodHours: 12,
+      penaltyType: 'fixed',
+      penaltyValue: 50,
+      penaltyFrequency: 'one_time',
+      description: 'Daily shift billing with 12-hour grace window.',
+      isActive: true,
+      createdAt: ts,
+      updatedAt: ts,
+    },
+    {
+      id: 'plan-monthly-pro',
+      name: 'Monthly Pro Fleet',
+      frequency: 'monthly',
+      baseAmountInr: 4500,
+      gstEnabled: true,
+      gstPercent: 18,
+      cycleStartDayOfMonth: 1,
+      cycleEndDayOfMonth: 0,
+      gracePeriodHours: 48,
+      penaltyType: 'percentage',
+      penaltyValue: 10,
+      penaltyFrequency: 'one_time',
+      description: 'Full month rental (1st to Month End) with 48h grace period.',
+      isActive: true,
+      createdAt: ts,
+      updatedAt: ts,
+    },
+  ];
+}
+
+function round2(n) {
+  return Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+}
+
+function refreshSubscriptionPenalty(sub) {
+  if (!sub) return null;
+  if (sub.paymentStatus === 'Paid' || sub.paymentStatus === 'Waived') {
+    return {
+      ...sub,
+      penaltyAmountInr: 0,
+      finalPayableInr: round2(sub.totalAmountInr),
+    };
+  }
+  const graceMs = sub.graceEndsAt ? new Date(sub.graceEndsAt).getTime() : NaN;
+  const nowMs = Date.now();
+  if (Number.isNaN(graceMs) || nowMs <= graceMs) {
+    return {
+      ...sub,
+      paymentStatus: sub.paymentStatus === 'Overdue' ? 'Pending' : sub.paymentStatus || 'Pending',
+      penaltyAmountInr: 0,
+      finalPayableInr: round2(sub.totalAmountInr),
+    };
+  }
+  const overdueDays = Math.max(1, Math.ceil((nowMs - graceMs) / (1000 * 60 * 60 * 24)));
+  const val = Math.max(0, Number(sub.penaltyValue || 0));
+  const singlePenalty =
+    sub.penaltyType === 'percentage'
+      ? round2((Number(sub.totalAmountInr || 0) * val) / 100)
+      : round2(val);
+  const penaltyAmountInr =
+    sub.penaltyFrequency === 'per_day' ? round2(singlePenalty * overdueDays) : singlePenalty;
+  return {
+    ...sub,
+    paymentStatus: 'Overdue',
+    penaltyAmountInr,
+    finalPayableInr: round2(Number(sub.totalAmountInr || 0) + penaltyAmountInr),
+  };
+}
+
+function createEmptyDb() {
+  const ts = nowIso();
+  const v1Id = 'veh-seed-001';
+  const v2Id = 'veh-seed-002';
+  const c1Id = 'chg-seed-001';
+  const c2Id = 'chg-seed-002';
+  const b1Id = 'bat-seed-001';
+  const b2Id = 'bat-seed-002';
+  const d1Id = 'drv-seed-001';
+
+  return {
+    counters: {
+      vehicle: 2,
+      charger: 2,
+      battery: 2,
+      driver: 1,
+      application: 1,
+    },
+    vehicles: [
+      {
+        id: v1Id,
+        slickVehicleId: 'SLK-VEH-0001',
+        registrationNumber: 'KA01AB4821',
+        chassisNumber: 'MBLHA10EY9H004821',
+        engineNumber: 'HA10EY9H019821',
+        brand: 'Honda',
+        model: 'Activa 6G',
+        variant: 'Deluxe',
+        manufacturingYear: 2024,
+        colour: 'Matte Black',
+        fuelType: 'Petrol',
+        engineCapacityCc: 109,
+        isGpsInstalled: true,
+        gps: {
+          gpsBrand: 'Ajjas Pro',
+          deviceImei: '864291049281741',
+          simNumber: '9880123401',
+          installationDate: '2025-11-10',
+        },
+        hasInsurance: true,
+        insurance: {
+          provider: 'ICICI Lombard',
+          policyNumber: 'ICICI-2025-882910',
+          insuranceType: 'Comprehensive',
+          policyStartDate: '2025-11-01',
+          policyExpiryDate: '2026-10-31',
+        },
+        purchaseDate: '2025-10-28',
+        currentOdometerKm: 4280,
+        lastServiceDate: '2026-09-12',
+        pucCertificateNumber: 'KA-PUC-992014',
+        pucExpiryDate: '2027-03-12',
+        additionalNotes: 'Primary fleet bike assigned to Koramangala Hub.',
+        status: 'Assigned',
+        media: [],
+        createdAt: ts,
+        updatedAt: ts,
+      },
+      {
+        id: v2Id,
+        slickVehicleId: 'SLK-VEH-0002',
+        registrationNumber: 'KA05MN7310',
+        chassisNumber: 'MD626AG48N2H07310',
+        engineNumber: 'AG48N2H087310',
+        brand: 'TVS',
+        model: 'Jupiter 125',
+        variant: 'Disc',
+        manufacturingYear: 2025,
+        colour: 'Pearl White',
+        fuelType: 'Petrol',
+        engineCapacityCc: 124,
+        isGpsInstalled: false,
+        hasInsurance: true,
+        insurance: {
+          provider: 'HDFC ERGO',
+          policyNumber: 'HDFC-2026-441092',
+          insuranceType: 'Third Party',
+          policyStartDate: '2026-01-15',
+          policyExpiryDate: '2027-01-14',
+        },
+        purchaseDate: '2026-01-10',
+        currentOdometerKm: 1120,
+        additionalNotes: 'Ready for deployment.',
+        status: 'Available',
+        media: [],
+        createdAt: ts,
+        updatedAt: ts,
+      },
+    ],
+    chargers: [
+      {
+        id: c1Id,
+        slickChargerId: 'SLK-CHG-0001',
+        brand: 'Slick Power',
+        model: 'SP-67V-10A Fast',
+        serialNumber: 'SLKCHG20250001',
+        identificationNumber: 'CHG-BLR-01',
+        outputVoltage: '67.2V',
+        outputCurrent: '10A',
+        wattage: '672W',
+        purchaseDate: '2025-10-20',
+        warrantyExpiryDate: '2027-10-20',
+        additionalNotes: 'Aluminum weatherproof enclosure.',
+        status: 'Assigned',
+        media: [],
+        createdAt: ts,
+        updatedAt: ts,
+      },
+      {
+        id: c2Id,
+        slickChargerId: 'SLK-CHG-0002',
+        brand: 'Slick Power',
+        model: 'SP-67V-15A Pro',
+        serialNumber: 'SLKCHG20260002',
+        identificationNumber: 'CHG-BLR-02',
+        outputVoltage: '67.2V',
+        outputCurrent: '15A',
+        wattage: '1008W',
+        purchaseDate: '2026-02-01',
+        warrantyExpiryDate: '2028-02-01',
+        status: 'Available',
+        media: [],
+        createdAt: ts,
+        updatedAt: ts,
+      },
+    ],
+    batteries: [
+      {
+        id: b1Id,
+        slickBatteryId: 'SLK-BAT-0001',
+        brand: 'Slick Energy (JBD)',
+        model: 'JBD-16S-60V-45Ah',
+        serialNumber: 'SLKBAT20250001',
+        identificationNumber: 'BAT-BLR-01',
+        bmsMacAddress: 'A4:C1:38:9F:2B:10',
+        voltage: '60V',
+        capacityAh: '45',
+        chemistry: 'LFP',
+        manufacturingDate: '2025-09-15',
+        purchaseDate: '2025-10-20',
+        warrantyExpiryDate: '2028-10-20',
+        additionalNotes: 'Paired with JBD Smart BMS telemetry.',
+        status: 'Assigned',
+        media: [],
+        createdAt: ts,
+        updatedAt: ts,
+      },
+      {
+        id: b2Id,
+        slickBatteryId: 'SLK-BAT-0002',
+        brand: 'Slick Energy (JBD)',
+        model: 'JBD-16S-60V-50Ah',
+        serialNumber: 'SLKBAT20260002',
+        identificationNumber: 'BAT-BLR-02',
+        bmsMacAddress: 'A4:C1:38:7E:4C:22',
+        voltage: '60V',
+        capacityAh: '50',
+        chemistry: 'NMC',
+        manufacturingDate: '2026-01-12',
+        purchaseDate: '2026-02-01',
+        warrantyExpiryDate: '2029-02-01',
+        status: 'Available',
+        media: [],
+        createdAt: ts,
+        updatedAt: ts,
+      },
+    ],
+    assignments: [
+      {
+        id: 'asg-seed-bat-001',
+        componentType: 'battery',
+        componentId: b1Id,
+        vehicleId: v1Id,
+        assignmentDate: ts,
+        assignmentStatus: 'Active',
+        notes: 'Initial hub pairing',
+        createdAt: ts,
+        updatedAt: ts,
+      },
+      {
+        id: 'asg-seed-chg-001',
+        componentType: 'charger',
+        componentId: c1Id,
+        vehicleId: v1Id,
+        assignmentDate: ts,
+        assignmentStatus: 'Active',
+        notes: 'Initial hub pairing',
+        createdAt: ts,
+        updatedAt: ts,
+      },
+    ],
+    drivers: [
+      {
+        id: d1Id,
+        slickDriverId: 'SLK-DRV-0001',
+        applicationId: 'SLK-APP-2026-0001',
+        fullName: 'Karthik P',
+        mobileNumber: '+91 9876543210',
+        otpVerified: true,
+        alternateMobile: '+91 9876543211',
+        dateOfBirth: '1997-06-14',
+        gender: 'Male',
+        residentialAddress: '12th Main, Koramangala 4th Block',
+        pinCode: '560034',
+        state: 'Karnataka',
+        city: 'Bengaluru',
+        emergencyContactName: 'Ramesh P',
+        emergencyContactNumber: '+91 9845012345',
+        currentlyWorking: 'Yes',
+        deliveryCompany: 'Zepto',
+        employeePartnerId: 'ZPT-BLR-8841',
+        employmentType: 'Full-time',
+        jobRole: 'Delivery Executive',
+        workingSince: '2024-03',
+        totalDeliveryExperience: '2 Years',
+        workingPinCode: '560034',
+        workingState: 'Karnataka',
+        workingCity: 'Bengaluru',
+        hubName: 'Koramangala Dark Store #4',
+        hubBranchId: 'KRM-04',
+        hubAddress: '80 Feet Road, Koramangala, Bengaluru',
+        workingAreaLocality: 'Koramangala / HSR Layout',
+        preferredDeliveryArea: 'Koramangala 1st-8th Block',
+        hubContactNumber: '+91 8041234567',
+        deliveryWorkType: 'Quick Commerce',
+        avgDailyDistanceKm: 85,
+        avgWorkingHours: 9,
+        workingDaysPerWeek: 6,
+        preferredShift: 'Morning',
+        drivingExperience: '4 Years',
+        hasValidDl: true,
+        dlNumber: 'KA01 20200048192',
+        dlExpiryDate: '2040-06-13',
+        currentVehicleType: 'Electric Scooter',
+        documents: {
+          aadhaar_card: { id: 'doc-1', driverId: d1Id, docType: 'aadhaar_card', verificationStatus: 'Verified' },
+          pan_card: { id: 'doc-2', driverId: d1Id, docType: 'pan_card', verificationStatus: 'Verified' },
+          address_proof: { id: 'doc-3', driverId: d1Id, docType: 'address_proof', verificationStatus: 'Verified' },
+          driving_licence: { id: 'doc-4', driverId: d1Id, docType: 'driving_licence', verificationStatus: 'Verified' },
+          profile_selfie: { id: 'doc-5', driverId: d1Id, docType: 'profile_selfie', verificationStatus: 'Verified' },
+          delivery_company_id: { id: 'doc-6', driverId: d1Id, docType: 'delivery_company_id', verificationStatus: 'Verified' },
+        },
+        acceptedTerms: true,
+        acceptedPrivacy: true,
+        applicationStatus: 'Active',
+        depositAmountInr: 5000,
+        depositStatus: 'Paid',
+        depositPaymentMethod: 'UPI',
+        depositTransactionRef: 'UPI-2026-SLK8810',
+        depositPaidAt: ts,
+        assignedVehicleId: v1Id,
+        assignedBatteryId: b1Id,
+        assignedChargerId: c1Id,
+        lastAppSyncAt: ts,
+        createdAt: ts,
+        updatedAt: ts,
+      },
+    ],
+    depositSettings: {
+      id: 'default',
+      fixedAmountInr: 5000,
+      title: 'Slick Electric Security Deposit',
+      upiId: 'slickelectric@okaxis',
+      instructions: 'Refundable security deposit required to assign a fleet vehicle (or skip if approved).',
+      requireBeforeAssignment: true,
+      updatedAt: ts,
+    },
+    subscriptionPlans: createDefaultSubscriptionPlans(ts),
+    driverSubscriptions: {},
+    media: [],
+  };
+}
+
+function readDb() {
+  if (!fs.existsSync(DB_FILE)) {
+    const seed = createEmptyDb();
+    fs.writeFileSync(DB_FILE, JSON.stringify(seed, null, 2));
+    return seed;
+  }
+  const db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+  if (!db.depositSettings) {
+    db.depositSettings = {
+      id: 'default',
+      fixedAmountInr: 5000,
+      title: 'Slick Electric Security Deposit',
+      upiId: 'slickelectric@okaxis',
+      instructions: 'Refundable security deposit required to assign a fleet vehicle (or skip if approved).',
+      requireBeforeAssignment: true,
+      updatedAt: nowIso(),
+    };
+  }
+  if (!Array.isArray(db.subscriptionPlans)) {
+    db.subscriptionPlans = createDefaultSubscriptionPlans(nowIso());
+  }
+  if (!db.driverSubscriptions || typeof db.driverSubscriptions !== 'object') {
+    db.driverSubscriptions = {};
+  }
+  return db;
+}
+
+function writeDb(db) {
+  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+}
+
+function formatCode(prefix, num) {
+  return `${prefix}-${String(num).padStart(4, '0')}`;
+}
+
+function normalizePhone(raw = '') {
+  const digits = String(raw).replace(/\D/g, '');
+  if (digits.length >= 10) {
+    return digits.slice(-10);
+  }
+  return digits;
+}
+
+function makeMediaToken(mediaId) {
+  return crypto.createHash('sha256').update(`slick-private:${mediaId}`).digest('hex').slice(0, 16);
+}
+
+function decorateMediaUrl(req, media) {
+  const base = `${req.protocol}://${req.get('host')}`;
+  return {
+    ...media,
+    url: `${base}/api/media/file/${media.id}?token=${makeMediaToken(media.id)}`,
+  };
+}
+
+function hydrateVehicle(req, db, v) {
+  const media = db.media
+    .filter((m) => m.assetType === 'vehicle' && m.assetId === v.id)
+    .map((m) => decorateMediaUrl(req, m));
+  const insMedia = media.find((m) => m.slot === 'insurance_document');
+  return {
+    ...v,
+    media: media.filter((m) => m.slot !== 'insurance_document'),
+    insurance: v.insurance
+      ? {
+          ...v.insurance,
+          documentUrl: insMedia ? insMedia.url : v.insurance.documentUrl,
+        }
+      : undefined,
+  };
+}
+
+function hydrateCharger(req, db, c) {
+  const media = db.media
+    .filter((m) => m.assetType === 'charger' && m.assetId === c.id)
+    .map((m) => decorateMediaUrl(req, m));
+  return { ...c, media };
+}
+
+function hydrateBattery(req, db, b) {
+  const media = db.media
+    .filter((m) => m.assetType === 'battery' && m.assetId === b.id)
+    .map((m) => decorateMediaUrl(req, m));
+  return { ...b, media };
+}
+
+function hydrateDriver(req, db, d) {
+  const docs = { ...d.documents };
+  for (const key of Object.keys(docs)) {
+    const doc = docs[key];
+    if (doc?.storagePath) {
+      const m = db.media.find((item) => item.storagePath === doc.storagePath);
+      if (m) {
+        docs[key] = { ...doc, url: decorateMediaUrl(req, m).url };
+      }
+    }
+  }
+  let profilePhotoUrl = d.profilePhotoUrl;
+  if (d.profilePhotoPath) {
+    const m = db.media.find((item) => item.storagePath === d.profilePhotoPath);
+    if (m) profilePhotoUrl = decorateMediaUrl(req, m).url;
+  }
+  return { ...d, profilePhotoUrl, documents: docs };
+}
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '15mb' }));
+
+// Temporary OTP stores in memory
+const otpStore = new Map();
+const emailOtpStore = new Map();
+
+// Multer storage organized into uploads/{assetType}/{assetId}/
+const storage = multer.diskStorage({
+  destination: (req, _file, cb) => {
+    const assetType = String(req.body.assetType || req.query.assetType || 'misc').replace(/[^a-z0-9_-]/gi, '');
+    const assetId = String(req.body.assetId || req.query.assetId || 'unassigned').replace(/[^a-z0-9_-]/gi, '');
+    const dir = path.join(UPLOADS_DIR, assetType, assetId);
+    fs.mkdirSync(dir, { recursive: true });
+    cb(null, dir);
+  },
+  filename: (req, file, cb) => {
+    const slot = String(req.body.slot || req.query.slot || 'file').replace(/[^a-z0-9_-]/gi, '');
+    const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
+    cb(null, `${slot}-${Date.now()}-${safeName}`);
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 55 * 1024 * 1024 },
+});
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, service: 'Slick Admin API & JBD Driver Sync', timestamp: nowIso() });
+});
+
+// ============================================================================
+// MEDIA UPLOAD & AUTHORIZED PRIVATE FILE ACCESS
+// ============================================================================
+app.post('/api/media/upload', upload.single('file'), (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ error: 'No file uploaded' });
+  }
+  const assetType = String(req.body.assetType || 'misc');
+  const assetId = String(req.body.assetId || 'unassigned');
+  const slot = String(req.body.slot || 'file');
+  const mimeType = req.file.mimetype || 'application/octet-stream';
+  const mediaType = mimeType.startsWith('video/')
+    ? 'video'
+    : mimeType.startsWith('image/')
+    ? 'image'
+    : 'document';
+
+  const db = readDb();
+  const relPath = path.relative(UPLOADS_DIR, req.file.path);
+  const record = {
+    id: `med-${crypto.randomUUID()}`,
+    assetType,
+    assetId,
+    slot,
+    mediaType,
+    originalFilename: req.file.originalname,
+    storagePath: relPath,
+    mimeType,
+    fileSizeBytes: req.file.size,
+    uploadedAt: nowIso(),
+  };
+
+  db.media.push(record);
+  writeDb(db);
+
+  res.status(201).json(decorateMediaUrl(req, record));
+});
+
+app.get('/api/media/file/:id', (req, res) => {
+  const db = readDb();
+  const record = db.media.find((m) => m.id === req.params.id);
+  if (!record) return res.status(404).json({ error: 'Media not found' });
+
+  const expectedToken = makeMediaToken(record.id);
+  if (req.query.token !== expectedToken) {
+    return res.status(403).json({ error: 'Unauthorized private media access' });
+  }
+
+  const fullPath = path.join(UPLOADS_DIR, record.storagePath);
+  if (!fs.existsSync(fullPath)) {
+    return res.status(404).json({ error: 'File missing on disk' });
+  }
+
+  if (req.query.download === '1') {
+    return res.download(fullPath, record.originalFilename);
+  }
+  res.setHeader('Content-Type', record.mimeType || 'application/octet-stream');
+  res.sendFile(fullPath);
+});
+
+app.delete('/api/media/:id', (req, res) => {
+  const db = readDb();
+  const idx = db.media.findIndex((m) => m.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Media record not found' });
+
+  const [removed] = db.media.splice(idx, 1);
+  const fullPath = path.join(UPLOADS_DIR, removed.storagePath);
+  if (fs.existsSync(fullPath)) {
+    fs.unlinkSync(fullPath);
+  }
+  writeDb(db);
+  res.json({ ok: true, deletedId: removed.id });
+});
+
+// ============================================================================
+// VEHICLES CRUD
+// ============================================================================
+app.get('/api/vehicles', (req, res) => {
+  const db = readDb();
+  res.json(db.vehicles.map((v) => hydrateVehicle(req, db, v)));
+});
+
+app.post('/api/vehicles', (req, res) => {
+  const db = readDb();
+  const body = req.body || {};
+  const reg = String(body.registrationNumber || '').trim().toUpperCase();
+  const chassis = String(body.chassisNumber || '').trim().toUpperCase();
+  const engine = String(body.engineNumber || '').trim().toUpperCase();
+
+  if (!reg || !chassis || !engine || !body.brand || !body.model || !body.manufacturingYear) {
+    return res.status(400).json({ error: 'Missing required vehicle identification fields' });
+  }
+  if (db.vehicles.some((v) => v.registrationNumber.toUpperCase() === reg)) {
+    return res.status(409).json({ error: `Duplicate registration number: ${reg}` });
+  }
+  if (db.vehicles.some((v) => v.chassisNumber.toUpperCase() === chassis)) {
+    return res.status(409).json({ error: `Duplicate chassis number: ${chassis}` });
+  }
+  if (db.vehicles.some((v) => v.engineNumber.toUpperCase() === engine)) {
+    return res.status(409).json({ error: `Duplicate engine number: ${engine}` });
+  }
+
+  db.counters.vehicle += 1;
+  const id = body.id || `veh-${crypto.randomUUID()}`;
+  const ts = nowIso();
+  const vehicle = {
+    id,
+    slickVehicleId: formatCode('SLK-VEH', db.counters.vehicle),
+    registrationNumber: reg,
+    chassisNumber: chassis,
+    engineNumber: engine,
+    brand: String(body.brand).trim(),
+    model: String(body.model).trim(),
+    variant: body.variant || '',
+    manufacturingYear: Number(body.manufacturingYear),
+    colour: body.colour || '',
+    fuelType: body.fuelType || 'Petrol',
+    engineCapacityCc: body.engineCapacityCc ? Number(body.engineCapacityCc) : undefined,
+    isGpsInstalled: Boolean(body.isGpsInstalled),
+    gps: body.isGpsInstalled ? body.gps : undefined,
+    hasInsurance: Boolean(body.hasInsurance),
+    insurance: body.hasInsurance ? body.insurance : undefined,
+    purchaseDate: body.purchaseDate,
+    currentOdometerKm: Number(body.currentOdometerKm || 0),
+    lastServiceDate: body.lastServiceDate || '',
+    pucCertificateNumber: body.pucCertificateNumber || '',
+    pucExpiryDate: body.pucExpiryDate || '',
+    additionalNotes: body.additionalNotes || '',
+    status: 'Available',
+    media: [],
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  db.vehicles.unshift(vehicle);
+  writeDb(db);
+  res.status(201).json(hydrateVehicle(req, db, vehicle));
+});
+
+app.put('/api/vehicles/:id', (req, res) => {
+  const db = readDb();
+  const idx = db.vehicles.findIndex((v) => v.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Vehicle not found' });
+
+  const body = req.body || {};
+  const existing = db.vehicles[idx];
+  const reg = String(body.registrationNumber ?? existing.registrationNumber).trim().toUpperCase();
+  const chassis = String(body.chassisNumber ?? existing.chassisNumber).trim().toUpperCase();
+  const engine = String(body.engineNumber ?? existing.engineNumber).trim().toUpperCase();
+
+  if (db.vehicles.some((v) => v.id !== existing.id && v.registrationNumber.toUpperCase() === reg)) {
+    return res.status(409).json({ error: `Duplicate registration number: ${reg}` });
+  }
+  if (db.vehicles.some((v) => v.id !== existing.id && v.chassisNumber.toUpperCase() === chassis)) {
+    return res.status(409).json({ error: `Duplicate chassis number: ${chassis}` });
+  }
+  if (db.vehicles.some((v) => v.id !== existing.id && v.engineNumber.toUpperCase() === engine)) {
+    return res.status(409).json({ error: `Duplicate engine number: ${engine}` });
+  }
+
+  const updated = {
+    ...existing,
+    ...body,
+    id: existing.id,
+    slickVehicleId: existing.slickVehicleId,
+    registrationNumber: reg,
+    chassisNumber: chassis,
+    engineNumber: engine,
+    updatedAt: nowIso(),
+  };
+  db.vehicles[idx] = updated;
+  writeDb(db);
+  res.json(hydrateVehicle(req, db, updated));
+});
+
+app.delete('/api/vehicles/:id', (req, res) => {
+  const db = readDb();
+  const idx = db.vehicles.findIndex((v) => v.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Vehicle not found' });
+
+  const [removed] = db.vehicles.splice(idx, 1);
+  // Release any active battery/charger assignments cleanly without deleting those assets
+  for (const asg of db.assignments) {
+    if (asg.vehicleId === removed.id && asg.assignmentStatus === 'Active') {
+      asg.assignmentStatus = 'Removed';
+      asg.removalDate = nowIso();
+      asg.updatedAt = nowIso();
+      if (asg.componentType === 'battery') {
+        const b = db.batteries.find((item) => item.id === asg.componentId);
+        if (b) b.status = 'Available';
+      } else if (asg.componentType === 'charger') {
+        const c = db.chargers.find((item) => item.id === asg.componentId);
+        if (c) c.status = 'Available';
+      }
+    }
+  }
+  // Remove only media belonging to this vehicle
+  const remainingMedia = [];
+  for (const m of db.media) {
+    if (m.assetType === 'vehicle' && m.assetId === removed.id) {
+      const fullPath = path.join(UPLOADS_DIR, m.storagePath);
+      if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+    } else {
+      remainingMedia.push(m);
+    }
+  }
+  db.media = remainingMedia;
+  writeDb(db);
+  res.json({ ok: true });
+});
+
+// ============================================================================
+// CHARGERS CRUD
+// ============================================================================
+app.get('/api/chargers', (req, res) => {
+  const db = readDb();
+  res.json(db.chargers.map((c) => hydrateCharger(req, db, c)));
+});
+
+app.post('/api/chargers', (req, res) => {
+  const db = readDb();
+  const body = req.body || {};
+  const serial = String(body.serialNumber || '').trim().toUpperCase();
+  const ident = String(body.identificationNumber || '').trim().toUpperCase();
+
+  if (!body.brand || !body.model || !serial) {
+    return res.status(400).json({ error: 'Charger brand, model, and serial number are required' });
+  }
+  if (db.chargers.some((c) => c.serialNumber.toUpperCase() === serial)) {
+    return res.status(409).json({ error: `Duplicate charger serial number: ${serial}` });
+  }
+  if (ident && db.chargers.some((c) => (c.identificationNumber || '').toUpperCase() === ident)) {
+    return res.status(409).json({ error: `Duplicate charger identification number: ${ident}` });
+  }
+
+  db.counters.charger += 1;
+  const ts = nowIso();
+  const charger = {
+    id: body.id || `chg-${crypto.randomUUID()}`,
+    slickChargerId: formatCode('SLK-CHG', db.counters.charger),
+    brand: String(body.brand).trim(),
+    model: String(body.model).trim(),
+    serialNumber: serial,
+    identificationNumber: ident || '',
+    outputVoltage: body.outputVoltage || '',
+    outputCurrent: body.outputCurrent || '',
+    wattage: body.wattage || '',
+    purchaseDate: body.purchaseDate || '',
+    warrantyExpiryDate: body.warrantyExpiryDate || '',
+    additionalNotes: body.additionalNotes || '',
+    status: 'Available',
+    media: [],
+    createdAt: ts,
+    updatedAt: ts,
+  };
+  db.chargers.unshift(charger);
+  writeDb(db);
+  res.status(201).json(hydrateCharger(req, db, charger));
+});
+
+app.put('/api/chargers/:id', (req, res) => {
+  const db = readDb();
+  const idx = db.chargers.findIndex((c) => c.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Charger not found' });
+
+  const existing = db.chargers[idx];
+  const body = req.body || {};
+  const serial = String(body.serialNumber ?? existing.serialNumber).trim().toUpperCase();
+  const ident = String(body.identificationNumber ?? existing.identificationNumber ?? '').trim().toUpperCase();
+
+  if (db.chargers.some((c) => c.id !== existing.id && c.serialNumber.toUpperCase() === serial)) {
+    return res.status(409).json({ error: `Duplicate charger serial number: ${serial}` });
+  }
+  if (ident && db.chargers.some((c) => c.id !== existing.id && (c.identificationNumber || '').toUpperCase() === ident)) {
+    return res.status(409).json({ error: `Duplicate charger identification number: ${ident}` });
+  }
+
+  const updated = {
+    ...existing,
+    ...body,
+    id: existing.id,
+    slickChargerId: existing.slickChargerId,
+    serialNumber: serial,
+    identificationNumber: ident,
+    updatedAt: nowIso(),
+  };
+  db.chargers[idx] = updated;
+  writeDb(db);
+  res.json(hydrateCharger(req, db, updated));
+});
+
+app.delete('/api/chargers/:id', (req, res) => {
+  const db = readDb();
+  const idx = db.chargers.findIndex((c) => c.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Charger not found' });
+  const [removed] = db.chargers.splice(idx, 1);
+
+  db.media = db.media.filter((m) => {
+    if (m.assetType === 'charger' && m.assetId === removed.id) {
+      const fullPath = path.join(UPLOADS_DIR, m.storagePath);
+      if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+      return false;
+    }
+    return true;
+  });
+  writeDb(db);
+  res.json({ ok: true });
+});
+
+// ============================================================================
+// BATTERIES CRUD
+// ============================================================================
+app.get('/api/batteries', (req, res) => {
+  const db = readDb();
+  res.json(db.batteries.map((b) => hydrateBattery(req, db, b)));
+});
+
+app.post('/api/batteries', (req, res) => {
+  const db = readDb();
+  const body = req.body || {};
+  const serial = String(body.serialNumber || '').trim().toUpperCase();
+  const ident = String(body.identificationNumber || '').trim().toUpperCase();
+
+  if (!body.brand || !body.model || !serial) {
+    return res.status(400).json({ error: 'Battery brand, model, and serial number are required' });
+  }
+  if (db.batteries.some((b) => b.serialNumber.toUpperCase() === serial)) {
+    return res.status(409).json({ error: `Duplicate battery serial number: ${serial}` });
+  }
+  if (ident && db.batteries.some((b) => (b.identificationNumber || '').toUpperCase() === ident)) {
+    return res.status(409).json({ error: `Duplicate battery identification number: ${ident}` });
+  }
+
+  db.counters.battery += 1;
+  const ts = nowIso();
+  const battery = {
+    id: body.id || `bat-${crypto.randomUUID()}`,
+    slickBatteryId: formatCode('SLK-BAT', db.counters.battery),
+    brand: String(body.brand).trim(),
+    model: String(body.model).trim(),
+    serialNumber: serial,
+    identificationNumber: ident || '',
+    bmsMacAddress: body.bmsMacAddress || '',
+    voltage: body.voltage || '',
+    capacityAh: body.capacityAh || '',
+    chemistry: body.chemistry || '',
+    manufacturingDate: body.manufacturingDate || '',
+    purchaseDate: body.purchaseDate || '',
+    warrantyExpiryDate: body.warrantyExpiryDate || '',
+    additionalNotes: body.additionalNotes || '',
+    status: 'Available',
+    media: [],
+    createdAt: ts,
+    updatedAt: ts,
+  };
+  db.batteries.unshift(battery);
+  writeDb(db);
+  res.status(201).json(hydrateBattery(req, db, battery));
+});
+
+app.put('/api/batteries/:id', (req, res) => {
+  const db = readDb();
+  const idx = db.batteries.findIndex((b) => b.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Battery not found' });
+
+  const existing = db.batteries[idx];
+  const body = req.body || {};
+  const serial = String(body.serialNumber ?? existing.serialNumber).trim().toUpperCase();
+  const ident = String(body.identificationNumber ?? existing.identificationNumber ?? '').trim().toUpperCase();
+
+  if (db.batteries.some((b) => b.id !== existing.id && b.serialNumber.toUpperCase() === serial)) {
+    return res.status(409).json({ error: `Duplicate battery serial number: ${serial}` });
+  }
+  if (ident && db.batteries.some((b) => b.id !== existing.id && (b.identificationNumber || '').toUpperCase() === ident)) {
+    return res.status(409).json({ error: `Duplicate battery identification number: ${ident}` });
+  }
+
+  const updated = {
+    ...existing,
+    ...body,
+    id: existing.id,
+    slickBatteryId: existing.slickBatteryId,
+    serialNumber: serial,
+    identificationNumber: ident,
+    updatedAt: nowIso(),
+  };
+  db.batteries[idx] = updated;
+  writeDb(db);
+  res.json(hydrateBattery(req, db, updated));
+});
+
+app.delete('/api/batteries/:id', (req, res) => {
+  const db = readDb();
+  const idx = db.batteries.findIndex((b) => b.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Battery not found' });
+  const [removed] = db.batteries.splice(idx, 1);
+
+  db.media = db.media.filter((m) => {
+    if (m.assetType === 'battery' && m.assetId === removed.id) {
+      const fullPath = path.join(UPLOADS_DIR, m.storagePath);
+      if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+      return false;
+    }
+    return true;
+  });
+  writeDb(db);
+  res.json({ ok: true });
+});
+
+// ============================================================================
+// COMPONENT ASSIGNMENTS (Battery <-> Vehicle, Charger <-> Vehicle)
+// ============================================================================
+app.get('/api/assignments', (_req, res) => {
+  const db = readDb();
+  res.json(db.assignments);
+});
+
+app.post('/api/assignments/assign', (req, res) => {
+  const db = readDb();
+  const { componentType, componentId, vehicleId, notes } = req.body || {};
+  if (!['battery', 'charger'].includes(componentType) || !componentId || !vehicleId) {
+    return res.status(400).json({ error: 'componentType, componentId, and vehicleId are required' });
+  }
+
+  const collection = componentType === 'battery' ? db.batteries : db.chargers;
+  const comp = collection.find((c) => c.id === componentId);
+  const veh = db.vehicles.find((v) => v.id === vehicleId);
+  if (!comp || !veh) {
+    return res.status(404).json({ error: 'Component or vehicle not found' });
+  }
+
+  const ts = nowIso();
+  let previousVehicleId;
+
+  // If this component was actively assigned to another vehicle, mark previous record Replaced
+  for (const asg of db.assignments) {
+    if (
+      asg.componentType === componentType &&
+      asg.componentId === componentId &&
+      asg.assignmentStatus === 'Active'
+    ) {
+      previousVehicleId = asg.vehicleId;
+      asg.assignmentStatus = 'Replaced';
+      asg.replacementDate = ts;
+      asg.updatedAt = ts;
+    }
+  }
+
+  // If the target vehicle already had a different active component of same type, mark that Replaced & free it
+  for (const asg of db.assignments) {
+    if (
+      asg.componentType === componentType &&
+      asg.vehicleId === vehicleId &&
+      asg.componentId !== componentId &&
+      asg.assignmentStatus === 'Active'
+    ) {
+      asg.assignmentStatus = 'Replaced';
+      asg.replacementDate = ts;
+      asg.updatedAt = ts;
+      const prevComp = collection.find((c) => c.id === asg.componentId);
+      if (prevComp) prevComp.status = 'Available';
+    }
+  }
+
+  const record = {
+    id: `asg-${crypto.randomUUID()}`,
+    componentType,
+    componentId,
+    vehicleId,
+    previousVehicleId,
+    assignmentDate: ts,
+    assignmentStatus: 'Active',
+    notes: notes || '',
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  comp.status = 'Assigned';
+  comp.updatedAt = ts;
+
+  // Sync any driver assigned to this vehicle
+  for (const drv of db.drivers) {
+    if (drv.assignedVehicleId === vehicleId) {
+      if (componentType === 'battery') drv.assignedBatteryId = componentId;
+      if (componentType === 'charger') drv.assignedChargerId = componentId;
+      drv.lastAppSyncAt = ts;
+      drv.updatedAt = ts;
+    }
+  }
+
+  db.assignments.unshift(record);
+  writeDb(db);
+  res.status(201).json(record);
+});
+
+app.post('/api/assignments/remove', (req, res) => {
+  const db = readDb();
+  const { componentType, componentId, vehicleId } = req.body || {};
+  const ts = nowIso();
+  const collection = componentType === 'battery' ? db.batteries : db.chargers;
+  const comp = collection.find((c) => c.id === componentId);
+
+  let updatedCount = 0;
+  for (const asg of db.assignments) {
+    if (
+      asg.componentType === componentType &&
+      asg.componentId === componentId &&
+      (!vehicleId || asg.vehicleId === vehicleId) &&
+      asg.assignmentStatus === 'Active'
+    ) {
+      asg.assignmentStatus = 'Removed';
+      asg.removalDate = ts;
+      asg.updatedAt = ts;
+      updatedCount += 1;
+    }
+  }
+
+  if (comp) {
+    comp.status = 'Available';
+    comp.updatedAt = ts;
+  }
+
+  for (const drv of db.drivers) {
+    if (componentType === 'battery' && drv.assignedBatteryId === componentId) {
+      drv.assignedBatteryId = undefined;
+      drv.lastAppSyncAt = ts;
+    }
+    if (componentType === 'charger' && drv.assignedChargerId === componentId) {
+      drv.assignedChargerId = undefined;
+      drv.lastAppSyncAt = ts;
+    }
+  }
+
+  writeDb(db);
+  res.json({ ok: true, updatedCount });
+});
+
+// ============================================================================
+// OTP ENDPOINTS FOR DRIVER ONBOARDING STEP 1 (Live 2Factor.in SMS OTP Only)
+// ============================================================================
+app.get('/api/otp/config', (_req, res) => {
+  const { apiKey, templateName } = getTwoFactorConfig();
+  res.json({
+    configured: Boolean(apiKey),
+    provider: apiKey ? '2factor' : 'unconfigured',
+    templateName: templateName || '',
+  });
+});
+
+app.post('/api/otp/config', (req, res) => {
+  const apiKey = String(req.body?.apiKey || '').trim();
+  const templateName = String(req.body?.templateName || '').trim();
+  if (!apiKey) {
+    return res.status(400).json({ error: '2Factor API Key is required' });
+  }
+  fs.writeFileSync(
+    OTP_CONFIG_FILE,
+    JSON.stringify({ apiKey, templateName, updatedAt: nowIso() }, null, 2)
+  );
+  res.json({ ok: true, configured: true, provider: '2factor', templateName });
+});
+
+app.post('/api/otp/send', async (req, res) => {
+  const phone = normalizePhone(req.body?.mobileNumber || '');
+  if (phone.length !== 10) {
+    return res.status(400).json({ error: 'Valid 10-digit Indian mobile number required' });
+  }
+
+  const { apiKey, templateName } = getTwoFactorConfig();
+  if (!apiKey) {
+    return res.status(400).json({
+      error: '2Factor.in live API key is not configured. Click "Configure 2Factor API Key" and paste your live key.',
+    });
+  }
+
+  try {
+    const endpoint = templateName
+      ? `https://2factor.in/API/V1/${encodeURIComponent(apiKey)}/SMS/+91${phone}/AUTOGEN/${encodeURIComponent(templateName)}`
+      : `https://2factor.in/API/V1/${encodeURIComponent(apiKey)}/SMS/+91${phone}/AUTOGEN`;
+    const tfRes = await fetch(endpoint);
+    const tfJson = await tfRes.json();
+    if (!tfRes.ok || tfJson.Status !== 'Success' || !tfJson.Details) {
+      return res.status(502).json({
+        error: tfJson.Details || '2Factor SMS gateway rejected the OTP request',
+      });
+    }
+    otpStore.set(phone, {
+      provider: '2factor',
+      sessionId: tfJson.Details,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+    return res.json({
+      ok: true,
+      provider: '2factor',
+      message: `SMS OTP sent to +91 ${phone}. Ask the driver for the OTP.`,
+    });
+  } catch (err) {
+    return res.status(502).json({
+      error: err instanceof Error ? err.message : 'Failed to reach 2Factor SMS API',
+    });
+  }
+});
+
+app.post('/api/otp/verify', async (req, res) => {
+  const phone = normalizePhone(req.body?.mobileNumber || '');
+  const code = String(req.body?.otp || '').trim();
+  const stored = otpStore.get(phone);
+  const { apiKey } = getTwoFactorConfig();
+
+  if (!apiKey) {
+    return res.status(400).json({ verified: false, error: '2Factor.in live API key is not configured.' });
+  }
+  if (!stored?.sessionId) {
+    return res.status(400).json({ verified: false, error: 'Please send an OTP to the driver first.' });
+  }
+
+  try {
+    const verifyUrl = `https://2factor.in/API/V1/${encodeURIComponent(apiKey)}/SMS/VERIFY/${encodeURIComponent(stored.sessionId)}/${encodeURIComponent(code)}`;
+    const tfRes = await fetch(verifyUrl);
+    const tfJson = await tfRes.json();
+    if (tfRes.ok && tfJson.Status === 'Success') {
+      otpStore.delete(phone);
+      return res.json({ verified: true, provider: '2factor' });
+    }
+    return res.status(400).json({
+      verified: false,
+      error: tfJson.Details || 'Invalid or expired OTP from driver.',
+    });
+  } catch (err) {
+    return res.status(502).json({
+      verified: false,
+      error: err instanceof Error ? err.message : 'Failed to verify OTP with 2Factor',
+    });
+  }
+});
+
+// ============================================================================
+// EMAIL OTP ENDPOINTS (Custom Domain e.g. verification@slickelectric.in)
+// ============================================================================
+app.get('/api/email-otp/config', (_req, res) => {
+  const cfg = getEmailConfig();
+  res.json({
+    configured: cfg.provider !== 'unconfigured',
+    provider: cfg.provider,
+    fromAddress: cfg.fromAddress,
+    smtpHost: cfg.smtpHost,
+    smtpPort: cfg.smtpPort,
+    smtpUser: cfg.smtpUser,
+  });
+});
+
+app.post('/api/email-otp/config', (req, res) => {
+  const body = req.body || {};
+  const mode = String(body.provider || 'smtp');
+  const fromAddress = String(
+    body.fromAddress || 'Slick Electric <verification@slickelectric.in>'
+  ).trim();
+
+  if (mode === 'resend') {
+    const resendApiKey = String(body.resendApiKey || '').trim();
+    if (!resendApiKey) {
+      return res.status(400).json({ error: 'Resend API Key is required' });
+    }
+    fs.writeFileSync(
+      EMAIL_CONFIG_FILE,
+      JSON.stringify({ resendApiKey, fromAddress, updatedAt: nowIso() }, null, 2)
+    );
+    return res.json({ ok: true, configured: true, provider: 'resend', fromAddress });
+  }
+
+  const smtpHost = String(body.smtpHost || '').trim();
+  const smtpPort = Number(body.smtpPort || 465);
+  const smtpUser = String(body.smtpUser || '').trim();
+  const smtpPass = String(body.smtpPass || '').trim();
+  if (!smtpHost || !smtpUser || !smtpPass) {
+    return res.status(400).json({ error: 'SMTP Host, Username, and Password are required' });
+  }
+  fs.writeFileSync(
+    EMAIL_CONFIG_FILE,
+    JSON.stringify(
+      { smtpHost, smtpPort, smtpUser, smtpPass, fromAddress, updatedAt: nowIso() },
+      null,
+      2
+    )
+  );
+  return res.json({ ok: true, configured: true, provider: 'smtp', fromAddress });
+});
+
+app.post('/api/email-otp/send', async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: 'Valid email address is required' });
+  }
+
+  const cfg = getEmailConfig();
+  if (cfg.provider === 'unconfigured') {
+    return res.status(400).json({
+      error:
+        'Custom domain email sender (e.g. verification@slickelectric.in) is not configured yet. Click "Configure Email Sender" to add SMTP or Resend credentials.',
+    });
+  }
+
+  const code = String(crypto.randomInt(100000, 999999));
+  const subject = 'Slick Electric — Driver Email Verification OTP';
+  const logoPath = path.join(__dirname, 'assets', 'slick-logo.png');
+  const hasLogo = fs.existsSync(logoPath);
+  const logoBase64 = hasLogo ? fs.readFileSync(logoPath).toString('base64') : '';
+
+  const html = `
+    <div style="font-family:Inter,Arial,sans-serif;max-width:540px;margin:0 auto;padding:28px;background:#ffffff;border:1px solid #e2e8f0;border-radius:20px;">
+      <div style="margin-bottom:20px;">
+        ${
+          hasLogo
+            ? '<img src="cid:slick-logo" alt="Slick Electric" style="height:40px;width:auto;display:block;" />'
+            : '<div style="display:inline-block;background:#C8F23A;color:#0f172a;font-weight:800;padding:6px 12px;border-radius:8px;font-size:13px;">SLICK ELECTRIC</div>'
+        }
+      </div>
+      <div style="height:2px;background:#C8F23A;margin-bottom:20px;border-radius:2px;"></div>
+      <h2 style="margin:0 0 8px;color:#0f172a;font-size:20px;font-weight:800;">Verify Your Email Address</h2>
+      <p style="color:#475569;font-size:14px;line-height:1.6;margin:0 0 18px;">
+        Welcome to <strong>Slick Electric</strong>. Share this 6-digit verification code with your onboarding coordinator or enter it in the driver registration form:
+      </p>
+      <div style="margin:20px 0;padding:18px;background:#0f172a;border-radius:14px;text-align:center;font-size:30px;font-weight:800;letter-spacing:8px;color:#C8F23A;">
+        ${code}
+      </div>
+      <p style="color:#64748b;font-size:12px;line-height:1.5;margin:18px 0 0;">
+        This OTP expires in 10 minutes. If you did not request driver onboarding with Slick Electric, please ignore this email.<br/>
+        Sent from ${cfg.fromAddress.replace(/[<>]/g, '')}
+      </p>
+    </div>
+  `;
+
+  try {
+    if (cfg.provider === 'resend') {
+      const resendBody = {
+        from: cfg.fromAddress,
+        to: [email],
+        subject,
+        html,
+        ...(hasLogo
+          ? {
+              attachments: [
+                {
+                  filename: 'slick-logo.png',
+                  content: logoBase64,
+                  content_id: 'slick-logo',
+                },
+              ],
+            }
+          : {}),
+      };
+      const rRes = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.resendApiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(resendBody),
+      });
+      const rJson = await rRes.json();
+      if (!rRes.ok) {
+        return res.status(502).json({
+          error: rJson.message || 'Resend rejected the verification email request',
+        });
+      }
+    } else {
+      const transporter = nodemailer.createTransport({
+        host: cfg.smtpHost,
+        port: cfg.smtpPort,
+        secure: cfg.smtpPort === 465,
+        auth: {
+          user: cfg.smtpUser,
+          pass: cfg.smtpPass,
+        },
+      });
+      await transporter.sendMail({
+        from: cfg.fromAddress,
+        to: email,
+        subject,
+        html,
+        ...(hasLogo
+          ? {
+              attachments: [
+                {
+                  filename: 'slick-logo.png',
+                  path: logoPath,
+                  cid: 'slick-logo',
+                },
+              ],
+            }
+          : {}),
+      });
+    }
+
+    emailOtpStore.set(email, {
+      code,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+    return res.json({
+      ok: true,
+      provider: cfg.provider,
+      fromAddress: cfg.fromAddress,
+      message: `Verification OTP sent to ${email} from ${cfg.fromAddress}`,
+    });
+  } catch (err) {
+    return res.status(502).json({
+      error: err instanceof Error ? err.message : 'Failed to send verification email',
+    });
+  }
+});
+
+app.post('/api/email-otp/verify', (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const code = String(req.body?.otp || '').trim();
+  const stored = emailOtpStore.get(email);
+  if (!stored) {
+    return res.status(400).json({ verified: false, error: 'Please send an email OTP first.' });
+  }
+  if (Date.now() > stored.expiresAt) {
+    emailOtpStore.delete(email);
+    return res.status(400).json({ verified: false, error: 'Email OTP expired. Please resend.' });
+  }
+  if (stored.code !== code) {
+    return res.status(400).json({ verified: false, error: 'Invalid Email OTP.' });
+  }
+  emailOtpStore.delete(email);
+  return res.json({ verified: true });
+});
+
+// ============================================================================
+// FIXED DEPOSIT SETTINGS & DRIVER DEPOSIT COLLECTION / SKIP
+// ============================================================================
+app.get('/api/deposit-settings', (_req, res) => {
+  const db = readDb();
+  res.json(db.depositSettings);
+});
+
+app.put('/api/deposit-settings', (req, res) => {
+  const db = readDb();
+  const body = req.body || {};
+  const amount = Number(body.fixedAmountInr);
+  if (Number.isNaN(amount) || amount < 0) {
+    return res.status(400).json({ error: 'Valid fixed deposit amount (INR) is required' });
+  }
+  db.depositSettings = {
+    ...db.depositSettings,
+    fixedAmountInr: amount,
+    title: String(body.title || db.depositSettings.title || 'Slick Electric Security Deposit').trim(),
+    upiId: String(body.upiId ?? db.depositSettings.upiId ?? '').trim(),
+    instructions: String(body.instructions ?? db.depositSettings.instructions ?? '').trim(),
+    requireBeforeAssignment:
+      body.requireBeforeAssignment !== undefined
+        ? Boolean(body.requireBeforeAssignment)
+        : db.depositSettings.requireBeforeAssignment,
+    updatedAt: nowIso(),
+  };
+  writeDb(db);
+  res.json(db.depositSettings);
+});
+
+app.post('/api/drivers/:id/deposit', (req, res) => {
+  const db = readDb();
+  const idx = db.drivers.findIndex((d) => d.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Driver not found' });
+
+  const existing = db.drivers[idx];
+  const body = req.body || {};
+  const action = String(body.action || '').toLowerCase(); // pay | skip | refund | reset
+  const ts = nowIso();
+  const amount =
+    body.amountInr !== undefined
+      ? Number(body.amountInr)
+      : Number(existing.depositAmountInr ?? db.depositSettings?.fixedAmountInr ?? 5000);
+
+  if (action === 'pay') {
+    existing.depositAmountInr = amount;
+    existing.depositStatus = 'Paid';
+    existing.depositPaymentMethod = String(body.paymentMethod || 'UPI');
+    existing.depositTransactionRef = String(body.transactionRef || '');
+    existing.depositPaidAt = ts;
+    existing.depositNotes = String(body.notes || '');
+  } else if (action === 'skip') {
+    existing.depositAmountInr = amount;
+    existing.depositStatus = 'Skipped';
+    existing.depositNotes = String(body.notes || 'Skipped during onboarding / admin override');
+  } else if (action === 'refund') {
+    existing.depositStatus = 'Refunded';
+    existing.depositNotes = String(body.notes || 'Deposit refunded');
+  } else {
+    existing.depositAmountInr = amount;
+    existing.depositStatus = 'Pending';
+    existing.depositPaymentMethod = undefined;
+    existing.depositTransactionRef = undefined;
+    existing.depositPaidAt = undefined;
+  }
+  existing.updatedAt = ts;
+  existing.lastAppSyncAt = ts;
+  writeDb(db);
+  res.json(hydrateDriver(req, db, existing));
+});
+
+// ============================================================================
+// BILLING MANAGEMENT: SUBSCRIPTION PLANS & DRIVER SUBSCRIPTIONS
+// ============================================================================
+function resolveDriverSubscription(db, driver) {
+  if (!driver) return null;
+  const phoneKey = normalizePhone(driver.mobileNumber || '');
+  const raw =
+    driver.subscription ||
+    db.driverSubscriptions?.[driver.id] ||
+    (phoneKey ? db.driverSubscriptions?.[`phone:${phoneKey}`] : null) ||
+    null;
+  return refreshSubscriptionPenalty(raw);
+}
+
+app.get('/api/subscription-plans', (_req, res) => {
+  const db = readDb();
+  res.json(db.subscriptionPlans || []);
+});
+
+app.post('/api/subscription-plans', (req, res) => {
+  const db = readDb();
+  const body = req.body || {};
+  if (!body.name || !String(body.name).trim()) {
+    return res.status(400).json({ error: 'Plan name is required' });
+  }
+  const ts = nowIso();
+  const plan = {
+    id: body.id || `plan-${crypto.randomUUID().slice(0, 8)}`,
+    name: String(body.name).trim(),
+    frequency: ['daily', 'weekly', 'monthly', 'custom'].includes(body.frequency)
+      ? body.frequency
+      : 'weekly',
+    customCycleDays:
+      body.customCycleDays !== undefined && body.customCycleDays !== ''
+        ? Number(body.customCycleDays)
+        : undefined,
+    baseAmountInr: Number(body.baseAmountInr || 0),
+    gstEnabled: Boolean(body.gstEnabled),
+    gstPercent: body.gstEnabled ? Number(body.gstPercent ?? 18) : 0,
+    cycleStartDayOfWeek:
+      body.cycleStartDayOfWeek !== undefined ? Number(body.cycleStartDayOfWeek) : 1,
+    cycleEndDayOfWeek:
+      body.cycleEndDayOfWeek !== undefined ? Number(body.cycleEndDayOfWeek) : 6,
+    cycleStartDayOfMonth:
+      body.cycleStartDayOfMonth !== undefined ? Number(body.cycleStartDayOfMonth) : 1,
+    cycleEndDayOfMonth:
+      body.cycleEndDayOfMonth !== undefined ? Number(body.cycleEndDayOfMonth) : 0,
+    dailyStartTime: body.dailyStartTime || '06:00',
+    dailyEndTime: body.dailyEndTime || '23:59',
+    gracePeriodHours: Number(body.gracePeriodHours ?? 24),
+    penaltyType: body.penaltyType === 'fixed' ? 'fixed' : 'percentage',
+    penaltyValue: Number(body.penaltyValue ?? 0),
+    penaltyFrequency: body.penaltyFrequency === 'per_day' ? 'per_day' : 'one_time',
+    description: body.description ? String(body.description).trim() : '',
+    isActive: body.isActive !== false,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+  db.subscriptionPlans.unshift(plan);
+  writeDb(db);
+  res.status(201).json(plan);
+});
+
+app.put('/api/subscription-plans/:id', (req, res) => {
+  const db = readDb();
+  const idx = db.subscriptionPlans.findIndex((p) => p.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Subscription plan not found' });
+  const body = req.body || {};
+  const existing = db.subscriptionPlans[idx];
+  const updated = {
+    ...existing,
+    ...body,
+    id: existing.id,
+    name: body.name !== undefined ? String(body.name).trim() : existing.name,
+    baseAmountInr:
+      body.baseAmountInr !== undefined ? Number(body.baseAmountInr) : existing.baseAmountInr,
+    gstEnabled: body.gstEnabled !== undefined ? Boolean(body.gstEnabled) : existing.gstEnabled,
+    gstPercent:
+      body.gstPercent !== undefined ? Number(body.gstPercent) : existing.gstPercent,
+    gracePeriodHours:
+      body.gracePeriodHours !== undefined
+        ? Number(body.gracePeriodHours)
+        : existing.gracePeriodHours,
+    penaltyValue:
+      body.penaltyValue !== undefined ? Number(body.penaltyValue) : existing.penaltyValue,
+    updatedAt: nowIso(),
+  };
+  db.subscriptionPlans[idx] = updated;
+  writeDb(db);
+  res.json(updated);
+});
+
+app.delete('/api/subscription-plans/:id', (req, res) => {
+  const db = readDb();
+  const idx = db.subscriptionPlans.findIndex((p) => p.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Subscription plan not found' });
+  db.subscriptionPlans.splice(idx, 1);
+  writeDb(db);
+  res.json({ ok: true });
+});
+
+app.get('/api/driver-subscriptions', (_req, res) => {
+  const db = readDb();
+  const result = {};
+  for (const [k, v] of Object.entries(db.driverSubscriptions || {})) {
+    if (!k.startsWith('phone:') && v) {
+      result[k] = refreshSubscriptionPenalty(v);
+    }
+  }
+  for (const d of db.drivers || []) {
+    const sub = resolveDriverSubscription(db, d);
+    if (sub) result[d.id] = sub;
+  }
+  res.json(result);
+});
+
+app.post('/api/drivers/:id/subscription', async (req, res) => {
+  const db = readDb();
+  const driverId = req.params.id;
+  const body = req.body || {};
+  const sub = body.subscription || null;
+  const phoneKey = normalizePhone(body.mobileNumber || '');
+  const ts = nowIso();
+
+  if (sub) {
+    sub.updatedAt = ts;
+  }
+
+  if (!db.driverSubscriptions || typeof db.driverSubscriptions !== 'object') {
+    db.driverSubscriptions = {};
+  }
+
+  if (sub) {
+    db.driverSubscriptions[driverId] = sub;
+    if (phoneKey) db.driverSubscriptions[`phone:${phoneKey}`] = sub;
+  } else {
+    delete db.driverSubscriptions[driverId];
+    if (phoneKey) delete db.driverSubscriptions[`phone:${phoneKey}`];
+  }
+
+  const localDrv = db.drivers.find(
+    (d) => d.id === driverId || (phoneKey && normalizePhone(d.mobileNumber) === phoneKey)
+  );
+  if (localDrv) {
+    localDrv.subscription = sub;
+    localDrv.updatedAt = ts;
+    localDrv.lastAppSyncAt = ts;
+  }
+  writeDb(db);
+
+  // Best-effort sync to Supabase if column exists
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (sbUrl && sbKey) {
+    try {
+      await fetch(`${sbUrl}/rest/v1/drivers?id=eq.${encodeURIComponent(driverId)}`, {
+        method: 'PATCH',
+        headers: {
+          apikey: sbKey,
+          Authorization: `Bearer ${sbKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ subscription: sub, last_app_sync_at: ts }),
+      });
+    } catch {
+      // Ignore if migration 003 hasn't been applied in Supabase yet
+    }
+  }
+
+  res.json({ ok: true, subscription: refreshSubscriptionPenalty(sub) });
+});
+
+app.post('/api/drivers/:id/subscription/payment', async (req, res) => {
+  const db = readDb();
+  const driverId = req.params.id;
+  const body = req.body || {};
+  const phoneKey = normalizePhone(body.mobileNumber || '');
+  const action = String(body.action || 'pay');
+  const ts = nowIso();
+
+  const localDrv = db.drivers.find(
+    (d) => d.id === driverId || (phoneKey && normalizePhone(d.mobileNumber) === phoneKey)
+  );
+  const existing =
+    localDrv?.subscription ||
+    db.driverSubscriptions?.[driverId] ||
+    (phoneKey ? db.driverSubscriptions?.[`phone:${phoneKey}`] : null);
+
+  if (!existing) {
+    return res.status(404).json({ error: 'No active subscription found for this driver' });
+  }
+
+  const updated = { ...existing, updatedAt: ts };
+  if (action === 'pay') {
+    updated.paymentStatus = 'Paid';
+    updated.paymentMethod = String(body.paymentMethod || 'UPI');
+    updated.transactionRef = String(body.transactionRef || '');
+    updated.paidAt = ts;
+  } else if (action === 'waive') {
+    updated.paymentStatus = 'Waived';
+    updated.penaltyAmountInr = 0;
+    updated.finalPayableInr = round2(updated.totalAmountInr);
+  } else {
+    updated.paymentStatus = 'Pending';
+    updated.paymentMethod = undefined;
+    updated.transactionRef = undefined;
+    updated.paidAt = undefined;
+  }
+
+  const refreshed = refreshSubscriptionPenalty(updated);
+  db.driverSubscriptions[driverId] = refreshed;
+  if (phoneKey) db.driverSubscriptions[`phone:${phoneKey}`] = refreshed;
+  if (localDrv) {
+    localDrv.subscription = refreshed;
+    localDrv.updatedAt = ts;
+    localDrv.lastAppSyncAt = ts;
+  }
+  writeDb(db);
+
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (sbUrl && sbKey) {
+    try {
+      await fetch(`${sbUrl}/rest/v1/drivers?id=eq.${encodeURIComponent(driverId)}`, {
+        method: 'PATCH',
+        headers: {
+          apikey: sbKey,
+          Authorization: `Bearer ${sbKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ subscription: refreshed, last_app_sync_at: ts }),
+      });
+    } catch {
+      // Ignore
+    }
+  }
+
+  res.json({ ok: true, subscription: refreshed });
+});
+
+// ============================================================================
+// RAZORPAY PAYMENT LINKS + EMAIL NOTIFICATION + LIVE CALLBACK SYNC
+// ============================================================================
+app.post('/api/payments/razorpay/send-deposit-link', async (req, res) => {
+  const body = req.body || {};
+  const driverId = String(body.driverId || '').trim();
+  const driverEmail = String(body.driverEmail || '').trim().toLowerCase();
+  const driverName = String(body.driverName || 'Slick Driver').trim();
+  const rawPhone = normalizePhone(body.driverPhone || '');
+
+  if (!driverId) {
+    return res.status(400).json({ error: 'driverId is required' });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(driverEmail)) {
+    return res.status(400).json({ error: 'A valid driver email address is required to send the payment link.' });
+  }
+
+  const db = readDb();
+  const amountInr = Number(body.amountInr ?? db.depositSettings?.fixedAmountInr ?? 2000);
+  if (Number.isNaN(amountInr) || amountInr < 1) {
+    return res.status(400).json({ error: 'Valid deposit amount (>= ₹1) is required' });
+  }
+
+  const { keyId, keySecret } = getRazorpayConfig();
+  if (!keyId || !keySecret) {
+    return res.status(400).json({ error: 'Razorpay live keys are not configured on the server.' });
+  }
+
+  const baseApiUrl = `${req.protocol}://${req.get('host')}`;
+  const referenceId = `slk_${driverId.replace(/[^a-zA-Z0-9]/g, '').slice(-12)}_${Date.now()}`.slice(0, 40);
+
+  try {
+    const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`;
+    const rzpRes = await fetch('https://api.razorpay.com/v1/payment_links', {
+      method: 'POST',
+      headers: {
+        Authorization: authHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        amount: Math.round(amountInr * 100),
+        currency: 'INR',
+        accept_partial: false,
+        reference_id: referenceId,
+        description: `Slick Electric Security Deposit — ${driverName}`,
+        customer: {
+          name: driverName,
+          email: driverEmail,
+          ...(rawPhone.length === 10 ? { contact: `+91${rawPhone}` } : {}),
+        },
+        notify: { sms: false, email: false },
+        reminder_enable: true,
+        notes: {
+          driver_id: driverId,
+          amount_inr: String(amountInr),
+        },
+        callback_url: `${baseApiUrl}/api/payments/razorpay/callback?driverId=${encodeURIComponent(driverId)}`,
+        callback_method: 'get',
+      }),
+    });
+
+    const rzpJson = await rzpRes.json();
+    if (!rzpRes.ok || !rzpJson.short_url) {
+      return res.status(502).json({
+        error: rzpJson?.error?.description || 'Razorpay failed to generate payment link.',
+      });
+    }
+
+    const paymentLinkId = rzpJson.id;
+    const shortUrl = rzpJson.short_url;
+
+    const linksMap = readPaymentLinks();
+    linksMap[paymentLinkId] = {
+      driverId,
+      driverEmail,
+      driverName,
+      amountInr,
+      shortUrl,
+      status: rzpJson.status || 'created',
+      createdAt: nowIso(),
+    };
+    writePaymentLinks(linksMap);
+
+    // Save link reference on local driver record if present
+    const localDrv = db.drivers.find((d) => d.id === driverId);
+    if (localDrv) {
+      localDrv.razorpayPaymentLinkId = paymentLinkId;
+      localDrv.razorpayPaymentLinkUrl = shortUrl;
+      localDrv.depositAmountInr = amountInr;
+      writeDb(db);
+    }
+
+    // Send branded Slick Electric email via Resend / SMTP
+    const logoPath = path.join(__dirname, 'assets', 'slick-logo.png');
+    const hasLogo = fs.existsSync(logoPath);
+    const formattedAmt = amountInr.toLocaleString('en-IN');
+
+    const html = `
+      <div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;padding:28px;background:#ffffff;border:1px solid #e2e8f0;border-radius:20px;">
+        <div style="margin-bottom:20px;">
+          ${
+            hasLogo
+              ? '<img src="cid:slick-logo" alt="Slick Electric" style="height:40px;width:auto;display:block;" />'
+              : '<div style="display:inline-block;background:#C8F23A;color:#0f172a;font-weight:800;padding:6px 12px;border-radius:8px;font-size:13px;">SLICK ELECTRIC</div>'
+          }
+        </div>
+        <div style="height:2px;background:#C8F23A;margin-bottom:20px;border-radius:2px;"></div>
+        <h2 style="margin:0 0 8px;color:#0f172a;font-size:21px;font-weight:800;">Complete Your Security Deposit</h2>
+        <p style="color:#475569;font-size:14px;line-height:1.6;margin:0 0 16px;">
+          Hi <strong>${driverName}</strong>,<br/>
+          Your Slick Electric driver onboarding is approved for activation. Please complete your refundable security deposit of <strong>₹${formattedAmt}</strong> so we can assign your vehicle immediately.
+        </p>
+        <div style="margin:20px 0;padding:18px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;">
+          <div style="font-size:12px;color:#64748b;text-transform:uppercase;font-weight:700;">Security Deposit Amount</div>
+          <div style="font-size:28px;font-weight:800;color:#0f172a;margin-top:4px;">₹${formattedAmt}</div>
+        </div>
+        <div style="margin:24px 0;">
+          <a href="${shortUrl}" target="_blank" style="display:inline-block;background:#C8F23A;color:#0f172a;text-decoration:none;font-weight:800;font-size:15px;padding:14px 28px;border-radius:12px;">
+            Pay Security Deposit ₹${formattedAmt} Now →
+          </a>
+        </div>
+        <p style="color:#64748b;font-size:12px;line-height:1.5;margin:16px 0 0;">
+          Or open this secure Razorpay link: <a href="${shortUrl}" style="color:#3f6212;">${shortUrl}</a>
+        </p>
+      </div>
+    `;
+
+    await sendBrandedEmail({
+      to: driverEmail,
+      subject: `Slick Electric — Pay Security Deposit ₹${formattedAmt} to Activate Account`,
+      html,
+    });
+
+    return res.json({
+      ok: true,
+      paymentLinkId,
+      shortUrl,
+      amountInr,
+      message: `Security deposit link (₹${formattedAmt}) sent to ${driverEmail}`,
+    });
+  } catch (err) {
+    return res.status(502).json({
+      error: err instanceof Error ? err.message : 'Failed to create or email payment link',
+    });
+  }
+});
+
+app.get('/api/payments/razorpay/callback', async (req, res) => {
+  const {
+    driverId: queryDriverId,
+    razorpay_payment_id: paymentId,
+    razorpay_payment_link_id: paymentLinkId,
+    razorpay_payment_link_reference_id: referenceId,
+    razorpay_payment_link_status: linkStatus,
+    razorpay_signature: signature,
+  } = req.query;
+
+  const { keySecret } = getRazorpayConfig();
+  if (!keySecret || !paymentLinkId || !paymentId || !signature) {
+    return res.status(400).send('<h2>Invalid Razorpay payment callback parameters.</h2>');
+  }
+
+  const message = `${paymentLinkId}|${referenceId || ''}|${linkStatus || ''}|${paymentId}`;
+  const expectedSig = crypto.createHmac('sha256', keySecret).update(message).digest('hex');
+
+  if (expectedSig !== signature || String(linkStatus) !== 'paid') {
+    return res.status(400).send('<h2>Payment signature verification failed or payment incomplete.</h2>');
+  }
+
+  const linksMap = readPaymentLinks();
+  const meta = linksMap[String(paymentLinkId)] || {};
+  const driverId = String(queryDriverId || meta.driverId || '');
+  const amountInr = meta.amountInr;
+
+  if (linksMap[String(paymentLinkId)]) {
+    linksMap[String(paymentLinkId)].status = 'paid';
+    linksMap[String(paymentLinkId)].paymentId = String(paymentId);
+    linksMap[String(paymentLinkId)].paidAt = nowIso();
+    writePaymentLinks(linksMap);
+  }
+
+  await markDriverDepositPaidEverywhere({
+    driverId,
+    paymentId: String(paymentId),
+    paymentLinkId: String(paymentLinkId),
+    amountInr,
+  });
+
+  res.send(`
+    <!doctype html>
+    <html>
+      <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>Payment Verified — Slick Electric</title>
+      </head>
+      <body style="font-family:Inter,Arial,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;">
+        <div style="max-width:460px;width:100%;background:#ffffff;border:1px solid #bef264;border-radius:24px;padding:32px;text-align:center;box-shadow:0 12px 32px rgba(15,23,42,0.08);">
+          <div style="width:56px;height:56px;border-radius:16px;background:#C8F23A;color:#0f172a;font-size:28px;font-weight:900;line-height:56px;margin:0 auto 18px;">✓</div>
+          <h1 style="font-size:22px;font-weight:800;margin:0 0 8px;">Security Deposit Paid!</h1>
+          <p style="font-size:14px;color:#475569;line-height:1.5;margin:0 0 20px;">
+            Thank you! Your Razorpay payment (<code>${String(paymentId)}</code>) has been verified and synced with Slick Electric Admin.
+          </p>
+          <a href="http://localhost:5173" style="display:inline-block;background:#C8F23A;color:#0f172a;text-decoration:none;font-weight:800;font-size:14px;padding:12px 24px;border-radius:12px;">
+            Return to Slick Admin →
+          </a>
+        </div>
+      </body>
+    </html>
+  `);
+});
+
+app.post('/api/payments/razorpay/sync-status', async (req, res) => {
+  const driverId = String(req.body?.driverId || '').trim();
+  let paymentLinkId = String(req.body?.paymentLinkId || '').trim();
+
+  if (!paymentLinkId && driverId) {
+    const linksMap = readPaymentLinks();
+    const entry = Object.entries(linksMap).find(([, val]) => val.driverId === driverId);
+    if (entry) paymentLinkId = entry[0];
+  }
+
+  if (!paymentLinkId) {
+    return res.status(400).json({ error: 'No Razorpay payment link found for this driver yet.' });
+  }
+
+  const { keyId, keySecret } = getRazorpayConfig();
+  if (!keyId || !keySecret) {
+    return res.status(400).json({ error: 'Razorpay live keys are not configured.' });
+  }
+
+  try {
+    const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`;
+    const rzpRes = await fetch(`https://api.razorpay.com/v1/payment_links/${encodeURIComponent(paymentLinkId)}`, {
+      headers: { Authorization: authHeader },
+    });
+    const rzpJson = await rzpRes.json();
+    if (!rzpRes.ok) {
+      return res.status(502).json({ error: rzpJson?.error?.description || 'Failed to fetch Razorpay status' });
+    }
+
+    const status = String(rzpJson.status || 'created');
+    const paymentId = rzpJson.payments?.[0]?.payment_id || '';
+    const linksMap = readPaymentLinks();
+    const meta = linksMap[paymentLinkId] || {};
+
+    if (status === 'paid') {
+      if (linksMap[paymentLinkId]) {
+        linksMap[paymentLinkId].status = 'paid';
+        linksMap[paymentLinkId].paymentId = paymentId;
+        writePaymentLinks(linksMap);
+      }
+      await markDriverDepositPaidEverywhere({
+        driverId: driverId || meta.driverId || '',
+        paymentId: paymentId || paymentLinkId,
+        paymentLinkId,
+        amountInr: meta.amountInr ?? Number(rzpJson.amount || 0) / 100,
+      });
+      return res.json({ paid: true, status: 'paid', paymentId });
+    }
+
+    return res.json({ paid: false, status });
+  } catch (err) {
+    return res.status(502).json({
+      error: err instanceof Error ? err.message : 'Failed to sync Razorpay payment status',
+    });
+  }
+});
+
+// ============================================================================
+// DRIVERS CRUD & ONBOARDING + JBD SMART BMS APP SYNC
+// ============================================================================
+app.get('/api/drivers', (req, res) => {
+  const db = readDb();
+  res.json(db.drivers.map((d) => hydrateDriver(req, db, d)));
+});
+
+app.post('/api/drivers', (req, res) => {
+  const db = readDb();
+  const body = req.body || {};
+  const cleanPhone = normalizePhone(body.mobileNumber || '');
+  if (!body.fullName || cleanPhone.length !== 10) {
+    return res.status(400).json({ error: 'Full name and valid 10-digit mobile number are required' });
+  }
+
+  const formattedPhone = `+91 ${cleanPhone}`;
+  if (db.drivers.some((d) => normalizePhone(d.mobileNumber) === cleanPhone)) {
+    return res.status(409).json({ error: `A driver with mobile ${formattedPhone} is already registered` });
+  }
+
+  db.counters.driver += 1;
+  db.counters.application += 1;
+  const ts = nowIso();
+  const id = body.id || `drv-${crypto.randomUUID()}`;
+  const docTypes = [
+    'aadhaar_card',
+    'pan_card',
+    'address_proof',
+    'driving_licence',
+    'profile_selfie',
+    'delivery_company_id',
+  ];
+  const documents = {};
+  for (const dt of docTypes) {
+    const incoming = body.documents?.[dt];
+    documents[dt] = {
+      id: incoming?.id || `doc-${crypto.randomUUID()}`,
+      driverId: id,
+      docType: dt,
+      originalFilename: incoming?.originalFilename || '',
+      storagePath: incoming?.storagePath || '',
+      mimeType: incoming?.mimeType || '',
+      fileSizeBytes: incoming?.fileSizeBytes || 0,
+      verificationStatus: incoming?.storagePath ? incoming?.verificationStatus || 'Uploaded' : 'Not Uploaded',
+      uploadedAt: incoming?.uploadedAt || (incoming?.storagePath ? ts : undefined),
+    };
+  }
+
+  const depositAmount =
+    body.depositAmountInr !== undefined
+      ? Number(body.depositAmountInr)
+      : Number(db.depositSettings?.fixedAmountInr ?? 5000);
+
+  const driver = {
+    ...body,
+    id,
+    slickDriverId: formatCode('SLK-DRV', db.counters.driver),
+    applicationId: `SLK-APP-2026-${String(db.counters.application).padStart(4, '0')}`,
+    mobileNumber: formattedPhone,
+    documents,
+    applicationStatus: body.applicationStatus || 'Registration Completed',
+    depositAmountInr: depositAmount,
+    depositStatus: body.depositStatus || 'Pending',
+    lastAppSyncAt: ts,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  db.drivers.unshift(driver);
+  writeDb(db);
+  res.status(201).json(hydrateDriver(req, db, driver));
+});
+
+app.put('/api/drivers/:id', (req, res) => {
+  const db = readDb();
+  const idx = db.drivers.findIndex((d) => d.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Driver not found' });
+
+  const existing = db.drivers[idx];
+  const body = req.body || {};
+  const ts = nowIso();
+
+  // If assigning vehicle, mark vehicle Assigned and link active battery/charger
+  if (body.assignedVehicleId !== undefined && body.assignedVehicleId !== existing.assignedVehicleId) {
+    if (existing.assignedVehicleId) {
+      const oldV = db.vehicles.find((v) => v.id === existing.assignedVehicleId);
+      if (oldV && oldV.status === 'Assigned') oldV.status = 'Available';
+    }
+    if (body.assignedVehicleId) {
+      const newV = db.vehicles.find((v) => v.id === body.assignedVehicleId);
+      if (newV) newV.status = 'Assigned';
+    }
+  }
+
+  const updated = {
+    ...existing,
+    ...body,
+    id: existing.id,
+    slickDriverId: existing.slickDriverId,
+    applicationId: existing.applicationId,
+    lastAppSyncAt: ts,
+    updatedAt: ts,
+  };
+  db.drivers[idx] = updated;
+  writeDb(db);
+  res.json(hydrateDriver(req, db, updated));
+});
+
+app.delete('/api/drivers/:id', (req, res) => {
+  const db = readDb();
+  const idx = db.drivers.findIndex((d) => d.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Driver not found' });
+  const [removed] = db.drivers.splice(idx, 1);
+
+  if (removed.assignedVehicleId) {
+    const v = db.vehicles.find((item) => item.id === removed.assignedVehicleId);
+    if (v && v.status === 'Assigned') v.status = 'Available';
+  }
+
+  db.media = db.media.filter((m) => {
+    if (m.assetType === 'driver' && m.assetId === removed.id) {
+      const fullPath = path.join(UPLOADS_DIR, m.storagePath);
+      if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+      return false;
+    }
+    return true;
+  });
+
+  writeDb(db);
+  res.json({ ok: true });
+});
+
+// ============================================================================
+// JBD SMART BMS APP SYNC ENDPOINTS
+// ============================================================================
+function buildSyncPayload(req, db, driver) {
+  const hydrated = hydrateDriver(req, db, driver);
+  const veh = driver.assignedVehicleId
+    ? db.vehicles.find((v) => v.id === driver.assignedVehicleId)
+    : null;
+
+  // Resolve battery: explicit assignedBatteryId OR active battery on assignedVehicleId
+  let bat = driver.assignedBatteryId
+    ? db.batteries.find((b) => b.id === driver.assignedBatteryId)
+    : null;
+  if (!bat && veh) {
+    const activeBatAsg = db.assignments.find(
+      (a) => a.componentType === 'battery' && a.vehicleId === veh.id && a.assignmentStatus === 'Active'
+    );
+    if (activeBatAsg) {
+      bat = db.batteries.find((b) => b.id === activeBatAsg.componentId) || null;
+    }
+  }
+
+  let chg = driver.assignedChargerId
+    ? db.chargers.find((c) => c.id === driver.assignedChargerId)
+    : null;
+  if (!chg && veh) {
+    const activeChgAsg = db.assignments.find(
+      (a) => a.componentType === 'charger' && a.vehicleId === veh.id && a.assignmentStatus === 'Active'
+    );
+    if (activeChgAsg) {
+      chg = db.chargers.find((c) => c.id === activeChgAsg.componentId) || null;
+    }
+  }
+
+  const docList = Object.values(hydrated.documents || {});
+  const kycSummary = {
+    verified: docList.filter((d) => d.verificationStatus === 'Verified').length,
+    uploaded: docList.filter((d) => d.verificationStatus === 'Uploaded' || d.verificationStatus === 'Under Verification').length,
+    pending: docList.filter((d) => d.verificationStatus === 'Not Uploaded').length,
+    rejected: docList.filter((d) => d.verificationStatus === 'Rejected').length,
+    total: docList.length,
+  };
+
+  const hydratedVeh = veh ? hydrateVehicle(req, db, veh) : null;
+  const hydratedBat = bat ? hydrateBattery(req, db, bat) : null;
+  const hydratedChg = chg ? hydrateCharger(req, db, chg) : null;
+
+  return {
+    found: true,
+    driverId: hydrated.slickDriverId,
+    applicationId: hydrated.applicationId,
+    fullName: hydrated.fullName,
+    mobileNumber: hydrated.mobileNumber,
+    email: hydrated.email || '',
+    profilePhotoUrl: hydrated.profilePhotoUrl,
+    applicationStatus: hydrated.applicationStatus,
+    depositStatus: hydrated.depositStatus || 'Pending',
+    depositAmountInr: hydrated.depositAmountInr ?? db.depositSettings?.fixedAmountInr ?? 5000,
+    deliveryCompany:
+      hydrated.deliveryCompany === 'Other' ? hydrated.otherCompanyName : hydrated.deliveryCompany,
+    workingCity: hydrated.workingCity || hydrated.city,
+    workingState: hydrated.workingState || hydrated.state,
+    hubName: hydrated.hubName,
+    liveMapUrl: hydrated.liveMapUrl || '',
+    assignedVehicle: hydratedVeh
+      ? {
+          id: hydratedVeh.id,
+          slickVehicleId: hydratedVeh.slickVehicleId,
+          registrationNumber: hydratedVeh.registrationNumber,
+          brand: hydratedVeh.brand,
+          model: hydratedVeh.model,
+          variant: hydratedVeh.variant,
+          manufacturingYear: hydratedVeh.manufacturingYear,
+          colour: hydratedVeh.colour,
+          fuelType: hydratedVeh.fuelType,
+          engineCapacityCc: hydratedVeh.engineCapacityCc,
+          chassisNumber: hydratedVeh.chassisNumber,
+          engineNumber: hydratedVeh.engineNumber,
+          currentOdometerKm: hydratedVeh.currentOdometerKm,
+          isGpsInstalled: hydratedVeh.isGpsInstalled,
+          hasInsurance: hydratedVeh.hasInsurance,
+          status: hydratedVeh.status,
+          photoUrl: hydratedVeh.media?.[0]?.url,
+        }
+      : null,
+    assignedBattery: hydratedBat
+      ? {
+          id: hydratedBat.id,
+          slickBatteryId: hydratedBat.slickBatteryId,
+          brand: hydratedBat.brand,
+          model: hydratedBat.model,
+          serialNumber: hydratedBat.serialNumber,
+          identificationNumber: hydratedBat.identificationNumber,
+          bmsMacAddress: hydratedBat.bmsMacAddress,
+          voltage: hydratedBat.voltage,
+          capacityAh: hydratedBat.capacityAh,
+          chemistry: hydratedBat.chemistry,
+          warrantyExpiryDate: hydratedBat.warrantyExpiryDate,
+          status: hydratedBat.status,
+          photoUrl: hydratedBat.media?.[0]?.url,
+        }
+      : null,
+    assignedCharger: hydratedChg
+      ? {
+          id: hydratedChg.id,
+          slickChargerId: hydratedChg.slickChargerId,
+          brand: hydratedChg.brand,
+          model: hydratedChg.model,
+          serialNumber: hydratedChg.serialNumber,
+          identificationNumber: hydratedChg.identificationNumber,
+          outputVoltage: hydratedChg.outputVoltage,
+          outputCurrent: hydratedChg.outputCurrent,
+          wattage: hydratedChg.wattage,
+          warrantyExpiryDate: hydratedChg.warrantyExpiryDate,
+          status: hydratedChg.status,
+          photoUrl: hydratedChg.media?.[0]?.url,
+        }
+      : null,
+    kycSummary,
+    subscription: resolveDriverSubscription(db, driver),
+    updatedAt: hydrated.updatedAt,
+  };
+}
+
+async function findSupabaseDriverByPhone(cleanPhone) {
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (!sbUrl || !sbKey) return null;
+  try {
+    const formatted = encodeURIComponent(`+91 ${cleanPhone}`);
+    const r = await fetch(`${sbUrl}/rest/v1/drivers?mobile_number=eq.${formatted}&select=id,full_name,mobile_number&limit=1`, {
+      headers: { apikey: sbKey, Authorization: `Bearer ${sbKey}` },
+    });
+    if (!r.ok) return null;
+    const rows = await r.json();
+    return rows?.[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+// Driver App Login OTP: ONLY onboarded Slick Admin drivers can log in via 2Factor SMS OTP
+app.post('/api/auth/driver-otp/send', async (req, res) => {
+  const phone = normalizePhone(req.body?.mobileNumber || '');
+  if (phone.length !== 10) {
+    return res.status(400).json({ error: 'Enter a valid 10-digit mobile number.' });
+  }
+
+  const db = readDb();
+  const localDriver = db.drivers.find((d) => normalizePhone(d.mobileNumber) === phone);
+  const sbDriver = !localDriver ? await findSupabaseDriverByPhone(phone) : null;
+
+  if (!localDriver && !sbDriver) {
+    return res.status(404).json({
+      error: 'Mobile number is not registered in Slick Admin. Complete driver onboarding in Slick Admin first.',
+    });
+  }
+
+  const { apiKey, templateName } = getTwoFactorConfig();
+  if (!apiKey) {
+    return res.status(400).json({
+      error: '2Factor.in SMS API key is not configured on the Slick Admin server.',
+    });
+  }
+
+  try {
+    const endpoint = templateName
+      ? `https://2factor.in/API/V1/${encodeURIComponent(apiKey)}/SMS/+91${phone}/AUTOGEN/${encodeURIComponent(templateName)}`
+      : `https://2factor.in/API/V1/${encodeURIComponent(apiKey)}/SMS/+91${phone}/AUTOGEN`;
+    const tfRes = await fetch(endpoint);
+    const tfJson = await tfRes.json();
+    if (!tfRes.ok || tfJson.Status !== 'Success' || !tfJson.Details) {
+      return res.status(502).json({
+        error: tfJson.Details || '2Factor SMS gateway failed to send OTP.',
+      });
+    }
+    otpStore.set(`app:${phone}`, {
+      provider: '2factor',
+      sessionId: tfJson.Details,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+    return res.json({
+      ok: true,
+      message: `SMS OTP sent to +91 ${phone}`,
+    });
+  } catch (err) {
+    return res.status(502).json({
+      error: err instanceof Error ? err.message : 'Failed to reach 2Factor SMS API.',
+    });
+  }
+});
+
+app.post('/api/auth/driver-otp/verify', async (req, res) => {
+  const phone = normalizePhone(req.body?.mobileNumber || '');
+  const code = String(req.body?.otp || '').trim();
+  const stored = otpStore.get(`app:${phone}`);
+  const { apiKey } = getTwoFactorConfig();
+
+  if (!apiKey) {
+    return res.status(400).json({ verified: false, error: '2Factor.in SMS API key is not configured.' });
+  }
+  if (!stored?.sessionId) {
+    return res.status(400).json({ verified: false, error: 'Please request an OTP first.' });
+  }
+
+  try {
+    const verifyUrl = `https://2factor.in/API/V1/${encodeURIComponent(apiKey)}/SMS/VERIFY/${encodeURIComponent(stored.sessionId)}/${encodeURIComponent(code)}`;
+    const tfRes = await fetch(verifyUrl);
+    const tfJson = await tfRes.json();
+    if (tfRes.ok && tfJson.Status === 'Success') {
+      otpStore.delete(`app:${phone}`);
+      const db = readDb();
+      const localDriver = db.drivers.find((d) => normalizePhone(d.mobileNumber) === phone);
+      return res.json({
+        verified: true,
+        driver: localDriver ? buildSyncPayload(req, db, localDriver) : null,
+      });
+    }
+    return res.status(400).json({
+      verified: false,
+      error: tfJson.Details || 'Invalid or expired OTP.',
+    });
+  } catch (err) {
+    return res.status(502).json({
+      verified: false,
+      error: err instanceof Error ? err.message : 'OTP verification failed.',
+    });
+  }
+});
+
+async function fetchFullSupabaseDriverPayload(db, cleanPhone) {
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (!sbUrl || !sbKey || !cleanPhone) return null;
+  try {
+    const sbGet = async (q) => {
+      const r = await fetch(`${sbUrl}/rest/v1/${q}`, {
+        headers: { apikey: sbKey, Authorization: `Bearer ${sbKey}` },
+      });
+      if (!r.ok) return null;
+      return r.json();
+    };
+    const formatted = encodeURIComponent(`+91 ${cleanPhone}`);
+    const rows = await sbGet(`drivers?mobile_number=eq.${formatted}&select=*,driver_documents(*)&limit=1`);
+    const d = rows?.[0];
+    if (!d) return null;
+
+    let assignedVehicle = null;
+    if (d.assigned_vehicle_id) {
+      const vRows = await sbGet(`vehicles?id=eq.${d.assigned_vehicle_id}&limit=1`);
+      const v = vRows?.[0];
+      if (v) {
+        assignedVehicle = {
+          id: String(v.id),
+          slickVehicleId: String(v.slick_vehicle_id),
+          registrationNumber: String(v.registration_number),
+          brand: String(v.brand),
+          model: String(v.model),
+          variant: v.variant || undefined,
+          manufacturingYear: v.manufacturing_year ? Number(v.manufacturing_year) : undefined,
+          colour: v.colour || undefined,
+          fuelType: v.fuel_type || undefined,
+          engineCapacityCc: v.engine_capacity_cc ? Number(v.engine_capacity_cc) : undefined,
+          chassisNumber: v.chassis_number || undefined,
+          engineNumber: v.engine_number || undefined,
+          currentOdometerKm: v.current_odometer_km ? Number(v.current_odometer_km) : 0,
+          isGpsInstalled: Boolean(v.is_gps_installed),
+          hasInsurance: Boolean(v.has_insurance),
+          status: String(v.status),
+        };
+      }
+    }
+
+    let assignedBattery = null;
+    if (d.assigned_battery_id) {
+      const bRows = await sbGet(`batteries?id=eq.${d.assigned_battery_id}&limit=1`);
+      const b = bRows?.[0];
+      if (b) {
+        assignedBattery = {
+          id: String(b.id),
+          slickBatteryId: String(b.slick_battery_id),
+          brand: b.brand || undefined,
+          model: b.model || undefined,
+          serialNumber: String(b.serial_number),
+          identificationNumber: b.identification_number || undefined,
+          bmsMacAddress: b.bms_mac_address || undefined,
+          voltage: b.voltage || undefined,
+          capacityAh: b.capacity_ah || undefined,
+          chemistry: b.chemistry || undefined,
+          warrantyExpiryDate: b.warranty_expiry_date || undefined,
+          status: b.status || undefined,
+        };
+      }
+    }
+
+    let assignedCharger = null;
+    if (d.assigned_charger_id) {
+      const cRows = await sbGet(`chargers?id=eq.${d.assigned_charger_id}&limit=1`);
+      const c = cRows?.[0];
+      if (c) {
+        assignedCharger = {
+          id: String(c.id),
+          slickChargerId: String(c.slick_charger_id),
+          brand: c.brand || undefined,
+          model: c.model || undefined,
+          serialNumber: String(c.serial_number),
+          identificationNumber: c.identification_number || undefined,
+          outputVoltage: c.output_voltage || undefined,
+          outputCurrent: c.output_current || undefined,
+          wattage: c.wattage || undefined,
+          warrantyExpiryDate: c.warranty_expiry_date || undefined,
+          status: c.status || undefined,
+        };
+      }
+    }
+
+    const docs = d.driver_documents || [];
+    const kycSummary = {
+      verified: docs.filter((x) => x.verification_status === 'Verified').length,
+      uploaded: docs.filter(
+        (x) =>
+          x.verification_status === 'Uploaded' || x.verification_status === 'Under Verification'
+      ).length,
+      pending: docs.filter((x) => x.verification_status === 'Not Uploaded').length,
+      rejected: docs.filter((x) => x.verification_status === 'Rejected').length,
+      total: docs.length || 6,
+    };
+
+    const subscription = resolveDriverSubscription(db, {
+      id: String(d.id),
+      mobileNumber: String(d.mobile_number),
+      subscription: d.subscription || null,
+    });
+
+    return {
+      found: true,
+      driverId: String(d.slick_driver_id),
+      applicationId: String(d.application_id),
+      fullName: String(d.full_name),
+      mobileNumber: String(d.mobile_number),
+      email: d.email || '',
+      applicationStatus: String(d.application_status),
+      depositStatus: d.deposit_status || 'Pending',
+      depositAmountInr: d.deposit_amount_inr ? Number(d.deposit_amount_inr) : 5000,
+      deliveryCompany:
+        d.delivery_company === 'Other' ? d.other_company_name : d.delivery_company || undefined,
+      workingCity: d.working_city || d.city || undefined,
+      workingState: d.working_state || d.state || undefined,
+      hubName: d.hub_name || undefined,
+      liveMapUrl: d.live_map_url || '',
+      assignedVehicleId: assignedVehicle?.slickVehicleId,
+      assignedBatteryId: assignedBattery?.slickBatteryId,
+      assignedChargerId: assignedCharger?.slickChargerId,
+      assignedVehicle,
+      assignedBattery,
+      assignedCharger,
+      kycSummary,
+      subscription,
+      updatedAt: String(d.updated_at || nowIso()),
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Used by jbd-bms-app to pull driver + assigned vehicle + JBD BMS battery MAC
+app.get('/api/sync/driver', async (req, res) => {
+  const db = readDb();
+  const phone = normalizePhone(String(req.query.phone || ''));
+  const driverId = String(req.query.driverId || '').trim();
+  const driver = db.drivers.find(
+    (d) =>
+      (phone && normalizePhone(d.mobileNumber) === phone) ||
+      (driverId && d.slickDriverId === driverId)
+  );
+  if (!driver) {
+    if (phone.length === 10) {
+      const sbPayload = await fetchFullSupabaseDriverPayload(db, phone);
+      if (sbPayload) return res.json(sbPayload);
+    }
+    return res.json({ found: false });
+  }
+  driver.lastAppSyncAt = nowIso();
+  writeDb(db);
+  res.json(buildSyncPayload(req, db, driver));
+});
+
+// Used by jbd-bms-app to push profile updates or create a driver record from the mobile app
+app.post('/api/sync/driver', (req, res) => {
+  const db = readDb();
+  const body = req.body || {};
+  const cleanPhone = normalizePhone(body.mobileNumber || body.ownerPhone || '');
+  if (cleanPhone.length !== 10) {
+    return res.status(400).json({ error: 'Valid 10-digit mobileNumber is required for sync' });
+  }
+
+  const ts = nowIso();
+  let driver = db.drivers.find((d) => normalizePhone(d.mobileNumber) === cleanPhone);
+  if (driver) {
+    if (body.fullName || body.ownerName) driver.fullName = String(body.fullName || body.ownerName).trim();
+    if (body.workingCity) driver.workingCity = body.workingCity;
+    if (body.deliveryCompany) driver.deliveryCompany = body.deliveryCompany;
+    driver.lastAppSyncAt = ts;
+    driver.updatedAt = ts;
+  } else {
+    db.counters.driver += 1;
+    db.counters.application += 1;
+    const id = `drv-${crypto.randomUUID()}`;
+    const docTypes = [
+      'aadhaar_card',
+      'pan_card',
+      'address_proof',
+      'driving_licence',
+      'profile_selfie',
+      'delivery_company_id',
+    ];
+    const documents = {};
+    for (const dt of docTypes) {
+      documents[dt] = {
+        id: `doc-${crypto.randomUUID()}`,
+        driverId: id,
+        docType: dt,
+        verificationStatus: 'Not Uploaded',
+      };
+    }
+    driver = {
+      id,
+      slickDriverId: formatCode('SLK-DRV', db.counters.driver),
+      applicationId: `SLK-APP-2026-${String(db.counters.application).padStart(4, '0')}`,
+      fullName: String(body.fullName || body.ownerName || 'Slick Rider').trim(),
+      mobileNumber: `+91 ${cleanPhone}`,
+      otpVerified: true,
+      hasValidDl: false,
+      documents,
+      acceptedTerms: true,
+      acceptedPrivacy: true,
+      applicationStatus: 'Documents Verification Pending',
+      lastAppSyncAt: ts,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    db.drivers.unshift(driver);
+  }
+
+  writeDb(db);
+  res.json(buildSyncPayload(req, db, driver));
+});
+
+app.get('/api/sync/drivers', (req, res) => {
+  const db = readDb();
+  res.json(db.drivers.map((d) => buildSyncPayload(req, db, d)));
+});
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Slick Admin API & JBD Driver Sync listening on http://localhost:${PORT}`);
+});

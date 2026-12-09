@@ -1,0 +1,436 @@
+import type {
+  Battery,
+  Charger,
+  ComponentAssignment,
+  DepositSettings,
+  Driver,
+  DriverSubscription,
+  MediaRecord,
+  SubscriptionPlan,
+  SyncedDriverPayload,
+  Vehicle,
+} from '../types';
+import { isSupabaseConfigured } from '../lib/supabase';
+import {
+  sbAssignComponent,
+  sbCreateBattery,
+  sbCreateCharger,
+  sbCreateDriver,
+  sbCreateVehicle,
+  sbDeleteBattery,
+  sbDeleteCharger,
+  sbDeleteDriver,
+  sbDeleteMedia,
+  sbDeleteVehicle,
+  sbGetAssignments,
+  sbGetBatteries,
+  sbGetChargers,
+  sbGetDepositSettings,
+  sbGetDrivers,
+  sbGetSyncedDrivers,
+  sbGetVehicles,
+  sbRemoveComponent,
+  sbUpdateBattery,
+  sbUpdateCharger,
+  sbUpdateDepositSettings,
+  sbUpdateDriver,
+  sbUpdateDriverDeposit,
+  sbUpdateVehicle,
+  sbUploadMediaFile,
+} from './supabaseRepository';
+
+const API_BASE =
+  (import.meta.env.VITE_API_BASE_URL as string | undefined) || 'http://localhost:4100';
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers || {}),
+    },
+    ...init,
+  });
+  const text = await res.text();
+  const data = text ? JSON.parse(text) : {};
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/jpg'];
+export const ALLOWED_VIDEO_TYPES = ['video/mp4', 'video/quicktime', 'video/webm'];
+export const ALLOWED_DOC_TYPES = ['application/pdf', ...ALLOWED_IMAGE_TYPES];
+
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+export const MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB
+export const MAX_DOC_BYTES = 10 * 1024 * 1024; // 10 MB
+
+export function validateMediaFile(
+  file: File,
+  kind: 'image' | 'video' | 'document' | 'image_or_video'
+): string | null {
+  const type = file.type.toLowerCase();
+  if (kind === 'image') {
+    if (!ALLOWED_IMAGE_TYPES.includes(type)) {
+      return `Unsupported image format (${file.name}). Use JPG, PNG, or WEBP.`;
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      return `Image ${file.name} exceeds 10 MB limit.`;
+    }
+  } else if (kind === 'video') {
+    if (!ALLOWED_VIDEO_TYPES.includes(type)) {
+      return `Unsupported video format (${file.name}). Use MP4, MOV, or WEBM.`;
+    }
+    if (file.size > MAX_VIDEO_BYTES) {
+      return `Video ${file.name} exceeds 50 MB limit.`;
+    }
+  } else if (kind === 'document') {
+    if (!ALLOWED_DOC_TYPES.includes(type)) {
+      return `Unsupported document format (${file.name}). Use PDF, JPG, PNG, or WEBP.`;
+    }
+    if (file.size > MAX_DOC_BYTES) {
+      return `Document ${file.name} exceeds 10 MB limit.`;
+    }
+  } else {
+    const isImg = ALLOWED_IMAGE_TYPES.includes(type);
+    const isVid = ALLOWED_VIDEO_TYPES.includes(type);
+    if (!isImg && !isVid) {
+      return `Unsupported file (${file.name}). Use JPG/PNG/WEBP or MP4/MOV/WEBM.`;
+    }
+    if (isImg && file.size > MAX_IMAGE_BYTES) return `Image ${file.name} exceeds 10 MB limit.`;
+    if (isVid && file.size > MAX_VIDEO_BYTES) return `Video ${file.name} exceeds 50 MB limit.`;
+  }
+  return null;
+}
+
+export function uploadMediaFile(
+  file: File,
+  assetType: 'vehicle' | 'charger' | 'battery' | 'driver',
+  assetId: string,
+  slot: string,
+  onProgress?: (pct: number) => void
+): Promise<MediaRecord> {
+  if (isSupabaseConfigured()) {
+    return sbUploadMediaFile(file, assetType, assetId, slot, onProgress);
+  }
+  return new Promise((resolve, reject) => {
+    const formData = new FormData();
+    formData.append('assetType', assetType);
+    formData.append('assetId', assetId);
+    formData.append('slot', slot);
+    formData.append('file', file);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${API_BASE}/api/media/upload`);
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && onProgress) {
+        onProgress(Math.round((evt.loaded / evt.total) * 100));
+      }
+    };
+    xhr.onload = () => {
+      try {
+        const json = JSON.parse(xhr.responseText || '{}');
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(json as MediaRecord);
+        } else {
+          reject(new Error(json.error || `Upload failed (${xhr.status})`));
+        }
+      } catch {
+        reject(new Error('Invalid response from upload server'));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network error during file upload'));
+    xhr.send(formData);
+  });
+}
+
+const useSb = () => isSupabaseConfigured();
+
+export const api = {
+  baseUrl: API_BASE,
+  health: () => request<{ ok: boolean; service: string; timestamp: string }>('/api/health'),
+
+  // Media
+  deleteMedia: async (id: string) => {
+    if (useSb()) {
+      await sbDeleteMedia(id);
+      return { ok: true };
+    }
+    return request<{ ok: boolean }>(`/api/media/${id}`, { method: 'DELETE' });
+  },
+
+  // Vehicles
+  getVehicles: () => (useSb() ? sbGetVehicles() : request<Vehicle[]>('/api/vehicles')),
+  createVehicle: (payload: Partial<Vehicle>) =>
+    useSb()
+      ? sbCreateVehicle(payload)
+      : request<Vehicle>('/api/vehicles', { method: 'POST', body: JSON.stringify(payload) }),
+  updateVehicle: (id: string, payload: Partial<Vehicle>) =>
+    useSb()
+      ? sbUpdateVehicle(id, payload)
+      : request<Vehicle>(`/api/vehicles/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteVehicle: async (id: string) => {
+    if (useSb()) {
+      await sbDeleteVehicle(id);
+      return { ok: true };
+    }
+    return request<{ ok: boolean }>(`/api/vehicles/${id}`, { method: 'DELETE' });
+  },
+
+  // Chargers
+  getChargers: () => (useSb() ? sbGetChargers() : request<Charger[]>('/api/chargers')),
+  createCharger: (payload: Partial<Charger>) =>
+    useSb()
+      ? sbCreateCharger(payload)
+      : request<Charger>('/api/chargers', { method: 'POST', body: JSON.stringify(payload) }),
+  updateCharger: (id: string, payload: Partial<Charger>) =>
+    useSb()
+      ? sbUpdateCharger(id, payload)
+      : request<Charger>(`/api/chargers/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteCharger: async (id: string) => {
+    if (useSb()) {
+      await sbDeleteCharger(id);
+      return { ok: true };
+    }
+    return request<{ ok: boolean }>(`/api/chargers/${id}`, { method: 'DELETE' });
+  },
+
+  // Batteries
+  getBatteries: () => (useSb() ? sbGetBatteries() : request<Battery[]>('/api/batteries')),
+  createBattery: (payload: Partial<Battery>) =>
+    useSb()
+      ? sbCreateBattery(payload)
+      : request<Battery>('/api/batteries', { method: 'POST', body: JSON.stringify(payload) }),
+  updateBattery: (id: string, payload: Partial<Battery>) =>
+    useSb()
+      ? sbUpdateBattery(id, payload)
+      : request<Battery>(`/api/batteries/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteBattery: async (id: string) => {
+    if (useSb()) {
+      await sbDeleteBattery(id);
+      return { ok: true };
+    }
+    return request<{ ok: boolean }>(`/api/batteries/${id}`, { method: 'DELETE' });
+  },
+
+  // Component Assignments
+  getAssignments: () =>
+    useSb() ? sbGetAssignments() : request<ComponentAssignment[]>('/api/assignments'),
+  assignComponent: (payload: {
+    componentType: 'battery' | 'charger';
+    componentId: string;
+    vehicleId: string;
+    notes?: string;
+  }) =>
+    useSb()
+      ? sbAssignComponent(payload)
+      : request<ComponentAssignment>('/api/assignments/assign', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+  removeComponent: async (payload: {
+    componentType: 'battery' | 'charger';
+    componentId: string;
+    vehicleId?: string;
+  }) => {
+    if (useSb()) {
+      await sbRemoveComponent(payload);
+      return { ok: true };
+    }
+    return request<{ ok: boolean }>('/api/assignments/remove', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // OTP (2Factor.in via Slick Admin backend, with offline demo fallback only if backend unreachable)
+  getOtpConfig: () =>
+    request<{ configured: boolean; provider: '2factor' | 'unconfigured'; templateName?: string }>(
+      '/api/otp/config'
+    ),
+  saveOtpConfig: (apiKey: string, templateName?: string) =>
+    request<{ ok: boolean; configured: boolean; provider: '2factor' }>('/api/otp/config', {
+      method: 'POST',
+      body: JSON.stringify({ apiKey, templateName }),
+    }),
+  sendOtp: (mobileNumber: string) =>
+    request<{ ok: boolean; provider: '2factor'; message: string }>('/api/otp/send', {
+      method: 'POST',
+      body: JSON.stringify({ mobileNumber }),
+    }),
+  verifyOtp: (mobileNumber: string, otp: string) =>
+    request<{ verified: boolean; provider: '2factor' }>('/api/otp/verify', {
+      method: 'POST',
+      body: JSON.stringify({ mobileNumber, otp }),
+    }),
+
+  // Email OTP (Custom Domain e.g. verification@slickelectric.in)
+  getEmailOtpConfig: () =>
+    request<{
+      configured: boolean;
+      provider: 'smtp' | 'resend' | 'unconfigured';
+      fromAddress: string;
+      smtpHost?: string;
+      smtpPort?: number;
+      smtpUser?: string;
+    }>('/api/email-otp/config'),
+  saveEmailOtpConfig: (payload: {
+    provider: 'smtp' | 'resend';
+    fromAddress: string;
+    smtpHost?: string;
+    smtpPort?: number;
+    smtpUser?: string;
+    smtpPass?: string;
+    resendApiKey?: string;
+  }) =>
+    request<{ ok: boolean; configured: boolean; provider: 'smtp' | 'resend'; fromAddress: string }>(
+      '/api/email-otp/config',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  sendEmailOtp: (email: string) =>
+    request<{ ok: boolean; provider: string; fromAddress: string; message: string }>(
+      '/api/email-otp/send',
+      {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      }
+    ),
+  verifyEmailOtp: (email: string, otp: string) =>
+    request<{ verified: boolean }>('/api/email-otp/verify', {
+      method: 'POST',
+      body: JSON.stringify({ email, otp }),
+    }),
+
+  // Drivers & Sync
+  getDrivers: async () => {
+    const [drivers, subsMap] = await Promise.all([
+      useSb() ? sbGetDrivers() : request<Driver[]>('/api/drivers'),
+      request<Record<string, DriverSubscription>>('/api/driver-subscriptions').catch(() => ({} as Record<string, DriverSubscription>)),
+    ]);
+    return drivers.map((d) => ({
+      ...d,
+      subscription: subsMap[d.id] || d.subscription || null,
+    }));
+  },
+  createDriver: (payload: Partial<Driver>) =>
+    useSb()
+      ? sbCreateDriver(payload)
+      : request<Driver>('/api/drivers', { method: 'POST', body: JSON.stringify(payload) }),
+  updateDriver: (id: string, payload: Partial<Driver>) =>
+    useSb()
+      ? sbUpdateDriver(id, payload)
+      : request<Driver>(`/api/drivers/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteDriver: async (id: string) => {
+    if (useSb()) {
+      await sbDeleteDriver(id);
+      return { ok: true };
+    }
+    return request<{ ok: boolean }>(`/api/drivers/${id}`, { method: 'DELETE' });
+  },
+  getSyncedDrivers: () =>
+    useSb() ? sbGetSyncedDrivers() : request<SyncedDriverPayload[]>('/api/sync/drivers'),
+
+  // Fixed Deposit Settings & Driver Deposit
+  getDepositSettings: () =>
+    useSb()
+      ? sbGetDepositSettings()
+      : request<DepositSettings>('/api/deposit-settings'),
+  updateDepositSettings: (payload: Partial<DepositSettings>) =>
+    useSb()
+      ? sbUpdateDepositSettings(payload)
+      : request<DepositSettings>('/api/deposit-settings', {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        }),
+  updateDriverDeposit: (
+    driverId: string,
+    payload: {
+      action: 'pay' | 'skip' | 'refund' | 'reset';
+      amountInr?: number;
+      paymentMethod?: string;
+      transactionRef?: string;
+      notes?: string;
+    }
+  ) =>
+    useSb()
+      ? sbUpdateDriverDeposit(driverId, payload)
+      : request<Driver>(`/api/drivers/${driverId}/deposit`, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+
+  // Razorpay Deposit Payment Link + Email + Status Sync
+  sendDepositPaymentLink: (payload: {
+    driverId: string;
+    driverName: string;
+    driverEmail: string;
+    driverPhone: string;
+    amountInr: number;
+  }) =>
+    request<{
+      ok: boolean;
+      paymentLinkId: string;
+      shortUrl: string;
+      amountInr: number;
+      message: string;
+    }>('/api/payments/razorpay/send-deposit-link', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  syncRazorpayStatus: (payload: { driverId: string; paymentLinkId: string }) =>
+    request<{ paid: boolean; status: string; paymentId?: string }>(
+      '/api/payments/razorpay/sync-status',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  // Billing Management: Subscription Plans & Driver Subscriptions
+  getSubscriptionPlans: () => request<SubscriptionPlan[]>('/api/subscription-plans'),
+  createSubscriptionPlan: (payload: Partial<SubscriptionPlan>) =>
+    request<SubscriptionPlan>('/api/subscription-plans', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateSubscriptionPlan: (id: string, payload: Partial<SubscriptionPlan>) =>
+    request<SubscriptionPlan>(`/api/subscription-plans/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteSubscriptionPlan: (id: string) =>
+    request<{ ok: boolean }>(`/api/subscription-plans/${id}`, {
+      method: 'DELETE',
+    }),
+  assignDriverSubscription: (
+    driverId: string,
+    payload: { subscription: DriverSubscription | null; mobileNumber?: string }
+  ) =>
+    request<{ ok: boolean; subscription: DriverSubscription | null }>(
+      `/api/drivers/${driverId}/subscription`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  updateDriverSubscriptionPayment: (
+    driverId: string,
+    payload: {
+      action: 'pay' | 'waive' | 'reset';
+      mobileNumber?: string;
+      paymentMethod?: string;
+      transactionRef?: string;
+    }
+  ) =>
+    request<{ ok: boolean; subscription: DriverSubscription | null }>(
+      `/api/drivers/${driverId}/subscription/payment`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+};

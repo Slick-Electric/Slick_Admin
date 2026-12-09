@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Build & TypeScript outputs
+dist/
+*.tsbuildinfo
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+
+# Local runtime data & uploads (may contain credentials or local DB state)
+server/data/*.json
+server/uploads/*
+
+# OS & editor files
+.DS_Store
+.vite/
