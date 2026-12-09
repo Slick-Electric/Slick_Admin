@@ -33,8 +33,13 @@ function assertSupabase() {
 
 function handleSbError(error: { code?: string; message: string } | null): void {
   if (!error) return;
-  if (error.code === 'PGRST205' || error.message.includes('schema cache') || error.message.includes('does not exist')) {
+  if (error.code === 'PGRST205' || /relation .* does not exist/i.test(error.message)) {
     throw new SupabaseSchemaMissingError();
+  }
+  if (error.code === 'PGRST204' || error.message.includes('schema cache')) {
+    throw new Error(
+      `Supabase schema update needed (${error.message}). Run 002_email_and_deposit.sql and 003_billing_and_subscriptions.sql in your Supabase SQL Editor.`
+    );
   }
   throw new Error(error.message);
 }
