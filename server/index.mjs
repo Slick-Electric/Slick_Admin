@@ -2642,16 +2642,19 @@ app.get('/api/sync/driver', async (req, res) => {
   const db = readDb();
   const phone = normalizePhone(String(req.query.phone || ''));
   const driverId = String(req.query.driverId || '').trim();
+
+  // Prefer live Supabase record when configured so updates from Slick Admin (Vercel/Supabase) sync immediately
+  if (phone.length === 10) {
+    const sbPayload = await fetchFullSupabaseDriverPayload(db, phone);
+    if (sbPayload) return res.json(sbPayload);
+  }
+
   const driver = db.drivers.find(
     (d) =>
       (phone && normalizePhone(d.mobileNumber) === phone) ||
       (driverId && d.slickDriverId === driverId)
   );
   if (!driver) {
-    if (phone.length === 10) {
-      const sbPayload = await fetchFullSupabaseDriverPayload(db, phone);
-      if (sbPayload) return res.json(sbPayload);
-    }
     return res.json({ found: false });
   }
   driver.lastAppSyncAt = nowIso();
