@@ -41,6 +41,7 @@ import {
 import { ComponentAssignmentPanel } from './AssignmentPanel';
 
 interface VehiclesTabProps {
+  navSeq?: number;
   vehicles: Vehicle[];
   batteries: Battery[];
   chargers: Charger[];
@@ -59,6 +60,7 @@ const MANDATORY_PHOTO_SLOTS = [
 ] as const;
 
 export const VehiclesTab: React.FC<VehiclesTabProps> = ({
+  navSeq = 0,
   vehicles,
   batteries,
   chargers,
@@ -69,6 +71,13 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
     const saved = sessionStorage.getItem('slick_vehicles_tab_mode');
     return saved === 'create' ? 'create' : 'list';
   });
+  const lastNavSeqRef = React.useRef(navSeq);
+  React.useEffect(() => {
+    if (navSeq !== lastNavSeqRef.current) {
+      lastNavSeqRef.current = navSeq;
+      setMode('list');
+    }
+  }, [navSeq]);
   React.useEffect(() => {
     if (mode === 'list' || mode === 'create') {
       sessionStorage.setItem('slick_vehicles_tab_mode', mode);
@@ -347,13 +356,7 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
       return;
     }
 
-    // Check mandatory 5 photos
-    for (const reqSlot of MANDATORY_PHOTO_SLOTS) {
-      if (!stagedMedia[reqSlot.key] || stagedMedia[reqSlot.key].length === 0) {
-        setFormError(`Mandatory photo missing: ${reqSlot.label}.`);
-        return;
-      }
-    }
+    // Photos and videos are optional for vehicles
 
     setSaving(true);
     try {
@@ -1028,23 +1031,22 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
         <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-5">
           <div>
             <h3 className="text-sm font-bold text-[#3F6212] uppercase tracking-wider">
-              5. Vehicle Media
+              5. Vehicle Media (Optional)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Mandatory 5 inspection photos plus optional 360° photos, damage photos, and videos.
+              Optional inspection photographs, 360° photos, damage photos, and videos.
             </p>
           </div>
 
           <div>
             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-600 mb-3">
-              Mandatory Photographs
+              Inspection Photographs (Optional)
             </h4>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
               {MANDATORY_PHOTO_SLOTS.map((slot) => (
                 <SlotDropzone
                   key={slot.key}
                   label={slot.label}
-                  required
                   acceptKind="image"
                   items={stagedMedia[slot.key] || []}
                   onAddFiles={(files) => addSlotFiles(slot.key, files, false)}
@@ -1142,8 +1144,8 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-bold text-slate-950">Vehicles</h2>
-          <p className="text-sm text-slate-500">
+          <h1 className="text-2xl font-bold text-slate-950">Vehicles</h1>
+          <p className="text-sm text-slate-500 mt-0.5">
             Manage all Slick Electric petrol bikes and fleet vehicle information.
           </p>
         </div>

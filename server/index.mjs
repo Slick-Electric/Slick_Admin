@@ -1731,6 +1731,265 @@ app.delete('/api/subscription-plans/:id', (req, res) => {
   res.json({ ok: true });
 });
 
+const DEFAULT_TERMS_TITLE = 'Slick Driver Terms & Conditions';
+const DEFAULT_TERMS_CONTENT = `1. Vehicle & Battery Usage
+You are responsible for operating the assigned Slick Electric vehicle, charger, and JBD Smart BMS battery safely and in accordance with traffic regulations.
+
+2. Security Deposit & Subscription Payments
+All scheduled subscription payments must be completed on or before the cycle due date. Late fees or grace-period penalties apply as configured in your assigned plan.
+
+3. Telemetry, GPS & Maintenance
+Live GPS tracking and BMS diagnostics may be monitored for fleet safety, theft prevention, and preventive maintenance. Report any vehicle or battery fault promptly via the Profile → Request Service option.
+
+4. Account & Privacy
+Your driver profile, KYC documents, and trip telemetry are used strictly for fleet operations and regulatory compliance.`;
+
+app.get('/api/terms', async (_req, res) => {
+  const db = readDb();
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (sbUrl && sbKey) {
+    try {
+      const r = await fetch(
+        `${sbUrl}/rest/v1/deposit_settings?id=eq.terms_conditions&select=*&limit=1`,
+        { headers: { apikey: sbKey, Authorization: `Bearer ${sbKey}` } }
+      );
+      if (r.ok) {
+        const rows = await r.json();
+        if (Array.isArray(rows) && rows.length > 0 && rows[0].instructions) {
+          return res.json({
+            id: 'terms_conditions',
+            title: rows[0].title || DEFAULT_TERMS_TITLE,
+            content: rows[0].instructions,
+            updatedAt: rows[0].updated_at || nowIso(),
+          });
+        }
+      }
+    } catch {
+      // Fall back to local db
+    }
+  }
+  const local = db.termsSettings || {
+    id: 'terms_conditions',
+    title: DEFAULT_TERMS_TITLE,
+    content: DEFAULT_TERMS_CONTENT,
+    updatedAt: nowIso(),
+  };
+  res.json(local);
+});
+
+app.put('/api/terms', async (req, res) => {
+  const db = readDb();
+  const body = req.body || {};
+  const ts = nowIso();
+  const next = {
+    id: 'terms_conditions',
+    title: String(body.title || DEFAULT_TERMS_TITLE).trim() || DEFAULT_TERMS_TITLE,
+    content: String(body.content ?? DEFAULT_TERMS_CONTENT).trim(),
+    updatedAt: ts,
+  };
+  db.termsSettings = next;
+  writeDb(db);
+
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (sbUrl && sbKey) {
+    try {
+      await fetch(`${sbUrl}/rest/v1/deposit_settings`, {
+        method: 'POST',
+        headers: {
+          apikey: sbKey,
+          Authorization: `Bearer ${sbKey}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates',
+        },
+        body: JSON.stringify({
+          id: 'terms_conditions',
+          fixed_amount_inr: 0,
+          title: next.title,
+          upi_id: null,
+          instructions: next.content,
+          require_before_assignment: false,
+          updated_at: ts,
+        }),
+      });
+    } catch {
+      // Ignore
+    }
+  }
+
+  res.json(next);
+});
+
+async function loadAllDriverRequests(db) {
+  const localList = Array.isArray(db.driverRequests) ? db.driverRequests : [];
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (sbUrl && sbKey) {
+    try {
+      const r = await fetch(
+        `${sbUrl}/rest/v1/deposit_settings?id=eq.driver_requests&select=instructions,updated_at&limit=1`,
+        { headers: { apikey: sbKey, Authorization: `Bearer ${sbKey}` } }
+      );
+      if (r.ok) {
+        const rows = await r.json();
+        if (Array.isArray(rows) && rows.length > 0 && rows[0].instructions) {
+          const parsed = JSON.parse(rows[0].instructions);
+          if (Array.isArray(parsed)) {
+            const byId = new Map();
+            for (const item of [...localList, ...parsed]) {
+              if (!item || !item.id) continue;
+              const existing = byId.get(item.id);
+              if (
+                !existing ||
+                String(item.updatedAt || item.createdAt || '') >=
+                  String(existing.updatedAt || existing.createdAt || '')
+              ) {
+                byId.set(item.id, item);
+              }
+            }
+            const merged = Array.from(byId.values()).sort((a, b) =>
+              String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+            );
+            return merged;
+          }
+        }
+      }
+    } catch {
+      // Fall back to local list
+    }
+  }
+  return [...localList].sort((a, b) =>
+    String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+  );
+}
+
+async function persistAllDriverRequests(db, list) {
+  const sorted = [...list].sort((a, b) =>
+    String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+  );
+  db.driverRequests = sorted;
+  writeDb(db);
+
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (sbUrl && sbKey) {
+    try {
+      await fetch(`${sbUrl}/rest/v1/deposit_settings`, {
+        method: 'POST',
+        headers: {
+          apikey: sbKey,
+          Authorization: `Bearer ${sbKey}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates',
+        },
+        body: JSON.stringify({
+          id: 'driver_requests',
+          fixed_amount_inr: 0,
+          title: 'Slick Driver Service & Leave Requests',
+          upi_id: null,
+          instructions: JSON.stringify(sorted),
+          require_before_assignment: false,
+          updated_at: nowIso(),
+        }),
+      });
+    } catch {
+      // Ignore remote sync error
+    }
+  }
+  return sorted;
+}
+
+app.get('/api/driver-requests', async (req, res) => {
+  const db = readDb();
+  const phoneFilter = normalizePhone(String(req.query.phone || ''));
+  const all = await loadAllDriverRequests(db);
+  if (phoneFilter) {
+    return res.json(all.filter((r) => normalizePhone(r.driverPhone || '') === phoneFilter));
+  }
+  res.json(all);
+});
+
+app.post('/api/driver-requests', async (req, res) => {
+  const db = readDb();
+  const body = req.body || {};
+  const kind = body.kind === 'leave' ? 'leave' : body.kind === 'service' ? 'service' : '';
+  if (!kind) {
+    return res.status(400).json({ error: 'kind must be "service" or "leave".' });
+  }
+  const title = String(body.title || '').trim();
+  if (!title) {
+    return res.status(400).json({ error: 'Request title / reason is required.' });
+  }
+  const cleanPhone = normalizePhone(String(body.driverPhone || body.mobileNumber || ''));
+  const matchedDriver = cleanPhone
+    ? (db.drivers || []).find((d) => normalizePhone(d.mobileNumber) === cleanPhone)
+    : null;
+  const ts = nowIso();
+  const record = {
+    id: String(body.id || `${kind === 'leave' ? 'lve' : 'svc'}-${crypto.randomUUID()}`),
+    kind,
+    driverId: String(body.driverId || matchedDriver?.id || '').trim() || undefined,
+    slickDriverId: String(body.slickDriverId || matchedDriver?.slickDriverId || '').trim() || undefined,
+    driverName: String(body.driverName || matchedDriver?.fullName || 'Slick Driver').trim(),
+    driverPhone:
+      cleanPhone.length === 10
+        ? `+91 ${cleanPhone}`
+        : String(body.driverPhone || matchedDriver?.mobileNumber || '').trim(),
+    driverEmail: String(body.driverEmail || matchedDriver?.email || '').trim() || undefined,
+    vehicleRegNo: String(body.vehicleRegNo || '').trim() || undefined,
+    title,
+    details: String(body.details || '').trim() || undefined,
+    fromDate: kind === 'leave' ? String(body.fromDate || '').trim() || undefined : undefined,
+    toDate: kind === 'leave' ? String(body.toDate || body.fromDate || '').trim() || undefined : undefined,
+    status: 'Pending',
+    adminNote: undefined,
+    createdAt: String(body.createdAt || ts),
+    updatedAt: ts,
+  };
+  const current = await loadAllDriverRequests(db);
+  const next = [record, ...current.filter((x) => x.id !== record.id)];
+  await persistAllDriverRequests(db, next);
+  res.status(201).json(record);
+});
+
+app.patch('/api/driver-requests/:id', async (req, res) => {
+  const db = readDb();
+  const reqId = String(req.params.id || '').trim();
+  const body = req.body || {};
+  const allowed = ['Pending', 'In Progress', 'Approved', 'Completed', 'Rejected'];
+  const status = String(body.status || '').trim();
+  if (!allowed.includes(status)) {
+    return res.status(400).json({ error: 'Invalid status value.' });
+  }
+  const current = await loadAllDriverRequests(db);
+  const idx = current.findIndex((r) => r.id === reqId);
+  if (idx < 0) {
+    return res.status(404).json({ error: 'Request not found.' });
+  }
+  const ts = nowIso();
+  const updated = {
+    ...current[idx],
+    status,
+    adminNote: body.adminNote !== undefined ? String(body.adminNote || '').trim() || undefined : current[idx].adminNote,
+    reviewedAt: ts,
+    updatedAt: ts,
+  };
+  const next = [...current];
+  next[idx] = updated;
+  await persistAllDriverRequests(db, next);
+  res.json(updated);
+});
+
+app.delete('/api/driver-requests/:id', async (req, res) => {
+  const db = readDb();
+  const reqId = String(req.params.id || '').trim();
+  const current = await loadAllDriverRequests(db);
+  const next = current.filter((r) => r.id !== reqId);
+  await persistAllDriverRequests(db, next);
+  res.json({ ok: true });
+});
+
 app.get('/api/driver-subscriptions', (_req, res) => {
   const db = readDb();
   const result = {};
@@ -1802,6 +2061,106 @@ app.post('/api/drivers/:id/subscription', async (req, res) => {
   res.json({ ok: true, subscription: refreshSubscriptionPenalty(sub) });
 });
 
+async function fetchDriverFromSupabaseByLookup({ driverId, mobileNumber }) {
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (!sbUrl || !sbKey) return null;
+  const phoneKey = normalizePhone(mobileNumber || '');
+  const tryFetch = async (query) => {
+    try {
+      const r = await fetch(`${sbUrl}/rest/v1/drivers?${query}&limit=1`, {
+        headers: { apikey: sbKey, Authorization: `Bearer ${sbKey}` },
+      });
+      if (!r.ok) return null;
+      const rows = await r.json();
+      return Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
+    } catch {
+      return null;
+    }
+  };
+  if (driverId && /^[0-9a-f-]{20,}$/i.test(driverId)) {
+    const byId = await tryFetch(`id=eq.${encodeURIComponent(driverId)}`);
+    if (byId) return byId;
+  }
+  if (phoneKey.length === 10) {
+    const byPhone = await tryFetch(`mobile_number=eq.${encodeURIComponent(`+91 ${phoneKey}`)}`);
+    if (byPhone) return byPhone;
+  }
+  return null;
+}
+
+async function markDriverSubscriptionPaidEverywhere({
+  driverId,
+  mobileNumber,
+  paymentMethod = 'Razorpay',
+  transactionRef = '',
+}) {
+  const db = readDb();
+  const phoneKey = normalizePhone(mobileNumber || '');
+  const ts = nowIso();
+  const localDrv = db.drivers.find(
+    (d) =>
+      (driverId && d.id === driverId) ||
+      (phoneKey && normalizePhone(d.mobileNumber) === phoneKey)
+  );
+  let resolvedId = localDrv?.id || driverId;
+  let existing =
+    localDrv?.subscription ||
+    (resolvedId ? db.driverSubscriptions?.[resolvedId] : null) ||
+    (phoneKey ? db.driverSubscriptions?.[`phone:${phoneKey}`] : null);
+
+  if (!existing) {
+    const sbDrv = await fetchDriverFromSupabaseByLookup({ driverId: resolvedId, mobileNumber });
+    if (sbDrv?.subscription) {
+      resolvedId = sbDrv.id || resolvedId;
+      existing = sbDrv.subscription;
+    }
+  }
+
+  if (!existing) return null;
+
+  const updated = {
+    ...existing,
+    paymentStatus: 'Paid',
+    paymentMethod,
+    transactionRef: String(transactionRef || ''),
+    paidAt: ts,
+    updatedAt: ts,
+  };
+  const refreshed = refreshSubscriptionPenalty(updated);
+  if (resolvedId) db.driverSubscriptions[resolvedId] = refreshed;
+  if (phoneKey) db.driverSubscriptions[`phone:${phoneKey}`] = refreshed;
+  if (localDrv) {
+    localDrv.subscription = refreshed;
+    localDrv.updatedAt = ts;
+    localDrv.lastAppSyncAt = ts;
+  }
+  writeDb(db);
+
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (sbUrl && sbKey && (resolvedId || phoneKey.length === 10)) {
+    const filter =
+      resolvedId && /^[0-9a-f-]{20,}$/i.test(resolvedId)
+        ? `id=eq.${encodeURIComponent(resolvedId)}`
+        : `mobile_number=eq.${encodeURIComponent(`+91 ${phoneKey}`)}`;
+    try {
+      await fetch(`${sbUrl}/rest/v1/drivers?${filter}`, {
+        method: 'PATCH',
+        headers: {
+          apikey: sbKey,
+          Authorization: `Bearer ${sbKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ subscription: refreshed, last_app_sync_at: ts }),
+      });
+    } catch {
+      // Ignore
+    }
+  }
+  return refreshed;
+}
+
 app.post('/api/drivers/:id/subscription/payment', async (req, res) => {
   const db = readDb();
   const driverId = req.params.id;
@@ -1809,6 +2168,19 @@ app.post('/api/drivers/:id/subscription/payment', async (req, res) => {
   const phoneKey = normalizePhone(body.mobileNumber || '');
   const action = String(body.action || 'pay');
   const ts = nowIso();
+
+  if (action === 'pay') {
+    const refreshed = await markDriverSubscriptionPaidEverywhere({
+      driverId,
+      mobileNumber: body.mobileNumber || '',
+      paymentMethod: String(body.paymentMethod || 'UPI'),
+      transactionRef: String(body.transactionRef || ''),
+    });
+    if (!refreshed) {
+      return res.status(404).json({ error: 'No active subscription found for this driver' });
+    }
+    return res.json({ ok: true, subscription: refreshed });
+  }
 
   const localDrv = db.drivers.find(
     (d) => d.id === driverId || (phoneKey && normalizePhone(d.mobileNumber) === phoneKey)
@@ -1823,12 +2195,7 @@ app.post('/api/drivers/:id/subscription/payment', async (req, res) => {
   }
 
   const updated = { ...existing, updatedAt: ts };
-  if (action === 'pay') {
-    updated.paymentStatus = 'Paid';
-    updated.paymentMethod = String(body.paymentMethod || 'UPI');
-    updated.transactionRef = String(body.transactionRef || '');
-    updated.paidAt = ts;
-  } else if (action === 'waive') {
+  if (action === 'waive') {
     updated.paymentStatus = 'Waived';
     updated.penaltyAmountInr = 0;
     updated.finalPayableInr = round2(updated.totalAmountInr);
@@ -1868,6 +2235,234 @@ app.post('/api/drivers/:id/subscription/payment', async (req, res) => {
   }
 
   res.json({ ok: true, subscription: refreshed });
+});
+
+app.post('/api/drivers/:id/subscription/razorpay-link', async (req, res) => {
+  const db = readDb();
+  const driverId = req.params.id;
+  const body = req.body || {};
+  const phoneKey = normalizePhone(body.mobileNumber || '');
+  let localDrv = db.drivers.find(
+    (d) => d.id === driverId || (phoneKey && normalizePhone(d.mobileNumber) === phoneKey)
+  );
+  let sub =
+    localDrv?.subscription ||
+    db.driverSubscriptions?.[driverId] ||
+    (phoneKey ? db.driverSubscriptions?.[`phone:${phoneKey}`] : null);
+
+  let resolvedDriverId = localDrv?.id || driverId;
+  if (!localDrv || !sub) {
+    const sbDrv = await fetchDriverFromSupabaseByLookup({ driverId: resolvedDriverId, mobileNumber: body.mobileNumber });
+    if (sbDrv) {
+      resolvedDriverId = sbDrv.id || resolvedDriverId;
+      if (!sub && sbDrv.subscription) sub = sbDrv.subscription;
+      if (!localDrv) {
+        localDrv = {
+          id: sbDrv.id,
+          fullName: sbDrv.full_name,
+          email: sbDrv.email,
+          mobileNumber: sbDrv.mobile_number,
+        };
+      }
+    }
+  }
+  const amountInr = Number(body.amountInr ?? sub?.finalPayableInr ?? 0);
+  if (Number.isNaN(amountInr) || amountInr < 1) {
+    return res.status(400).json({ error: 'Valid subscription payable amount (>= ₹1) is required' });
+  }
+
+  const { keyId, keySecret } = getRazorpayConfig();
+  if (!keyId || !keySecret) {
+    return res.status(400).json({ error: 'Razorpay keys are not configured in Slick Admin (.env).' });
+  }
+
+  const driverName = String(body.driverName || localDrv?.fullName || 'Slick Driver').trim();
+  const driverEmail = String(body.driverEmail || localDrv?.email || '').trim();
+  const planName = String(body.planName || sub?.planName || 'Subscription Plan').trim();
+  const baseApiUrl = `${req.protocol}://${req.get('host')}`;
+  const referenceId = `slksub_${resolvedDriverId.replace(/[^a-zA-Z0-9]/g, '').slice(-10)}_${Date.now()}`.slice(0, 40);
+
+  const customer = { name: driverName };
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(driverEmail)) customer.email = driverEmail;
+  if (phoneKey.length === 10) customer.contact = `+91${phoneKey}`;
+
+  try {
+    const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`;
+    const rzpRes = await fetch('https://api.razorpay.com/v1/payment_links', {
+      method: 'POST',
+      headers: {
+        Authorization: authHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        amount: Math.round(amountInr * 100),
+        currency: 'INR',
+        accept_partial: false,
+        reference_id: referenceId,
+        description: `Slick Driver ${planName} Subscription — ${driverName}`,
+        customer,
+        notify: { sms: false, email: false },
+        reminder_enable: false,
+        notes: {
+          kind: 'subscription',
+          driver_id: resolvedDriverId,
+          mobile_number: phoneKey,
+          plan_name: planName,
+          amount_inr: String(amountInr),
+        },
+        callback_url: `${baseApiUrl}/api/drivers/${encodeURIComponent(resolvedDriverId)}/subscription/razorpay-callback?mobileNumber=${encodeURIComponent(phoneKey)}`,
+        callback_method: 'get',
+      }),
+    });
+
+    const rzpJson = await rzpRes.json();
+    if (!rzpRes.ok || !rzpJson.short_url) {
+      return res.status(502).json({
+        error: rzpJson?.error?.description || 'Razorpay failed to create subscription payment link.',
+      });
+    }
+
+    const paymentLinkId = rzpJson.id;
+    const shortUrl = rzpJson.short_url;
+    const linksMap = readPaymentLinks();
+    linksMap[paymentLinkId] = {
+      kind: 'subscription',
+      driverId: resolvedDriverId,
+      mobileNumber: phoneKey,
+      driverName,
+      planName,
+      amountInr,
+      shortUrl,
+      status: rzpJson.status || 'created',
+      createdAt: nowIso(),
+    };
+    writePaymentLinks(linksMap);
+
+    return res.json({
+      ok: true,
+      paymentLinkId,
+      shortUrl,
+      amountInr,
+      keyId,
+    });
+  } catch (err) {
+    return res.status(502).json({
+      error: err instanceof Error ? err.message : 'Failed to create Razorpay payment link',
+    });
+  }
+});
+
+app.get('/api/drivers/:id/subscription/razorpay-callback', async (req, res) => {
+  const driverId = String(req.params.id || '');
+  const mobileNumber = String(req.query.mobileNumber || '');
+  const {
+    razorpay_payment_id: paymentId,
+    razorpay_payment_link_id: paymentLinkId,
+    razorpay_payment_link_reference_id: referenceId,
+    razorpay_payment_link_status: linkStatus,
+    razorpay_signature: signature,
+  } = req.query;
+
+  const { keySecret } = getRazorpayConfig();
+  if (!keySecret || !paymentLinkId || !paymentId || !signature) {
+    return res.status(400).send('<h2>Invalid Razorpay payment callback parameters.</h2>');
+  }
+
+  const message = `${paymentLinkId}|${referenceId || ''}|${linkStatus || ''}|${paymentId}`;
+  const expectedSig = crypto.createHmac('sha256', keySecret).update(message).digest('hex');
+
+  if (expectedSig !== signature || String(linkStatus) !== 'paid') {
+    return res.status(400).send('<h2>Payment signature verification failed or payment incomplete.</h2>');
+  }
+
+  const linksMap = readPaymentLinks();
+  const meta = linksMap[String(paymentLinkId)] || {};
+  if (linksMap[String(paymentLinkId)]) {
+    linksMap[String(paymentLinkId)].status = 'paid';
+    linksMap[String(paymentLinkId)].paymentId = String(paymentId);
+    linksMap[String(paymentLinkId)].paidAt = nowIso();
+    writePaymentLinks(linksMap);
+  }
+
+  await markDriverSubscriptionPaidEverywhere({
+    driverId: driverId || meta.driverId || '',
+    mobileNumber: mobileNumber || meta.mobileNumber || '',
+    paymentMethod: 'Razorpay',
+    transactionRef: String(paymentId),
+  });
+
+  res.send(`
+    <!doctype html>
+    <html>
+      <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>Subscription Paid — Slick Driver</title>
+      </head>
+      <body style="font-family:Inter,Arial,sans-serif;background:#f1f5f9;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;">
+        <div style="max-width:440px;width:100%;background:#ffffff;border-radius:24px;padding:32px;text-align:center;box-shadow:0 12px 32px rgba(15,23,42,0.08);">
+          <div style="width:56px;height:56px;border-radius:16px;background:#C8F23A;color:#0f172a;font-size:28px;font-weight:900;line-height:56px;margin:0 auto 18px;">✓</div>
+          <h1 style="font-size:22px;font-weight:800;margin:0 0 8px;">Subscription Payment Done!</h1>
+          <p style="font-size:14px;color:#475569;line-height:1.5;margin:0 0 20px;">
+            Your Razorpay payment (<code>${String(paymentId)}</code>) is verified. You can return to the <strong>Slick Driver</strong> app now.
+          </p>
+        </div>
+      </body>
+    </html>
+  `);
+});
+
+app.post('/api/drivers/:id/subscription/razorpay-status', async (req, res) => {
+  const driverId = String(req.params.id || '');
+  const paymentLinkId = String(req.body?.paymentLinkId || '').trim();
+  const mobileNumber = String(req.body?.mobileNumber || '');
+
+  if (!paymentLinkId) {
+    return res.status(400).json({ error: 'paymentLinkId is required' });
+  }
+
+  const { keyId, keySecret } = getRazorpayConfig();
+  if (!keyId || !keySecret) {
+    return res.status(400).json({ error: 'Razorpay keys are not configured.' });
+  }
+
+  try {
+    const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`;
+    const rzpRes = await fetch(`https://api.razorpay.com/v1/payment_links/${encodeURIComponent(paymentLinkId)}`, {
+      headers: { Authorization: authHeader },
+    });
+    const rzpJson = await rzpRes.json();
+    if (!rzpRes.ok) {
+      return res.status(502).json({ error: rzpJson?.error?.description || 'Failed to fetch Razorpay status' });
+    }
+
+    const status = String(rzpJson.status || 'created');
+    const paymentId = rzpJson.payments?.[0]?.payment_id || '';
+    const linksMap = readPaymentLinks();
+    const meta = linksMap[paymentLinkId] || {};
+
+    if (status === 'paid') {
+      if (linksMap[paymentLinkId]) {
+        linksMap[paymentLinkId].status = 'paid';
+        linksMap[paymentLinkId].paymentId = paymentId;
+        linksMap[paymentLinkId].paidAt = nowIso();
+        writePaymentLinks(linksMap);
+      }
+      const subscription = await markDriverSubscriptionPaidEverywhere({
+        driverId: driverId || meta.driverId || '',
+        mobileNumber: mobileNumber || meta.mobileNumber || '',
+        paymentMethod: 'Razorpay',
+        transactionRef: paymentId || paymentLinkId,
+      });
+      return res.json({ paid: true, status: 'paid', paymentId, subscription });
+    }
+
+    return res.json({ paid: false, status });
+  } catch (err) {
+    return res.status(502).json({
+      error: err instanceof Error ? err.message : 'Failed to verify Razorpay payment status',
+    });
+  }
 });
 
 // ============================================================================
@@ -2041,7 +2636,7 @@ app.get('/api/payments/razorpay/callback', async (req, res) => {
 
   const linksMap = readPaymentLinks();
   const meta = linksMap[String(paymentLinkId)] || {};
-  const driverId = String(queryDriverId || meta.driverId || '');
+  const driverId = String(meta.driverId || queryDriverId || '');
   const amountInr = meta.amountInr;
 
   if (linksMap[String(paymentLinkId)]) {
@@ -2084,15 +2679,27 @@ app.get('/api/payments/razorpay/callback', async (req, res) => {
 
 app.post('/api/payments/razorpay/sync-status', async (req, res) => {
   const driverId = String(req.body?.driverId || '').trim();
-  let paymentLinkId = String(req.body?.paymentLinkId || '').trim();
+  const requestedLinkId = String(req.body?.paymentLinkId || '').trim();
 
-  if (!paymentLinkId && driverId) {
-    const linksMap = readPaymentLinks();
-    const entry = Object.entries(linksMap).find(([, val]) => val.driverId === driverId);
-    if (entry) paymentLinkId = entry[0];
-  }
+  const linksMap = readPaymentLinks();
+  const driverLinks = driverId
+    ? Object.entries(linksMap)
+        .filter(([, val]) => val && val.driverId === driverId && val.kind !== 'subscription')
+        .sort((a, b) => String(b[1]?.createdAt || '').localeCompare(String(a[1]?.createdAt || '')))
+        .map(([id]) => id)
+    : [];
 
-  if (!paymentLinkId) {
+  // Guard against stale paymentLinkId from another driver or subscription links
+  const requestedMeta = requestedLinkId ? linksMap[requestedLinkId] : null;
+  const safeRequestedLinkId =
+    requestedLinkId &&
+    (!driverId || !requestedMeta?.driverId || requestedMeta.driverId === driverId) &&
+    requestedMeta?.kind !== 'subscription'
+      ? requestedLinkId
+      : '';
+
+  const candidateIds = Array.from(new Set([safeRequestedLinkId, ...driverLinks].filter(Boolean)));
+  if (candidateIds.length === 0) {
     return res.status(400).json({ error: 'No Razorpay payment link found for this driver yet.' });
   }
 
@@ -2103,35 +2710,49 @@ app.post('/api/payments/razorpay/sync-status', async (req, res) => {
 
   try {
     const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`;
-    const rzpRes = await fetch(`https://api.razorpay.com/v1/payment_links/${encodeURIComponent(paymentLinkId)}`, {
-      headers: { Authorization: authHeader },
-    });
-    const rzpJson = await rzpRes.json();
-    if (!rzpRes.ok) {
-      return res.status(502).json({ error: rzpJson?.error?.description || 'Failed to fetch Razorpay status' });
-    }
+    let latestStatus = 'created';
 
-    const status = String(rzpJson.status || 'created');
-    const paymentId = rzpJson.payments?.[0]?.payment_id || '';
-    const linksMap = readPaymentLinks();
-    const meta = linksMap[paymentLinkId] || {};
-
-    if (status === 'paid') {
-      if (linksMap[paymentLinkId]) {
-        linksMap[paymentLinkId].status = 'paid';
-        linksMap[paymentLinkId].paymentId = paymentId;
-        writePaymentLinks(linksMap);
-      }
-      await markDriverDepositPaidEverywhere({
-        driverId: driverId || meta.driverId || '',
-        paymentId: paymentId || paymentLinkId,
-        paymentLinkId,
-        amountInr: meta.amountInr ?? Number(rzpJson.amount || 0) / 100,
+    for (const candId of candidateIds) {
+      const rzpRes = await fetch(`https://api.razorpay.com/v1/payment_links/${encodeURIComponent(candId)}`, {
+        headers: { Authorization: authHeader },
       });
-      return res.json({ paid: true, status: 'paid', paymentId });
+      const rzpJson = await rzpRes.json();
+      if (!rzpRes.ok) {
+        if (candidateIds.length === 1) {
+          return res.status(502).json({ error: rzpJson?.error?.description || 'Failed to fetch Razorpay status' });
+        }
+        continue;
+      }
+
+      const meta = linksMap[candId] || {};
+      const linkOwnerId = String(meta.driverId || rzpJson?.notes?.driver_id || '').trim();
+      if (driverId && linkOwnerId && linkOwnerId !== driverId) {
+        continue;
+      }
+
+      const status = String(rzpJson.status || 'created');
+      latestStatus = status;
+      const paymentId = rzpJson.payments?.[0]?.payment_id || '';
+
+      if (status === 'paid') {
+        const freshMap = readPaymentLinks();
+        if (freshMap[candId]) {
+          freshMap[candId].status = 'paid';
+          freshMap[candId].paymentId = paymentId;
+          writePaymentLinks(freshMap);
+        }
+        const paidInr = Number(rzpJson.amount || 0) / 100 || meta.amountInr;
+        await markDriverDepositPaidEverywhere({
+          driverId: linkOwnerId || driverId || '',
+          paymentId: paymentId || candId,
+          paymentLinkId: candId,
+          amountInr: paidInr,
+        });
+        return res.json({ paid: true, status: 'paid', paymentId, paymentLinkId: candId });
+      }
     }
 
-    return res.json({ paid: false, status });
+    return res.json({ paid: false, status: latestStatus });
   } catch (err) {
     return res.status(502).json({
       error: err instanceof Error ? err.message : 'Failed to sync Razorpay payment status',
@@ -2158,6 +2779,13 @@ app.post('/api/drivers', (req, res) => {
   const formattedPhone = `+91 ${cleanPhone}`;
   if (db.drivers.some((d) => normalizePhone(d.mobileNumber) === cleanPhone)) {
     return res.status(409).json({ error: `A driver with mobile ${formattedPhone} is already registered` });
+  }
+  const cleanEmail = body.email ? String(body.email).trim().toLowerCase() : '';
+  if (
+    cleanEmail &&
+    db.drivers.some((d) => String(d.email || '').trim().toLowerCase() === cleanEmail)
+  ) {
+    return res.status(409).json({ error: `A driver with email ${cleanEmail} is already registered` });
   }
 
   db.counters.driver += 1;
@@ -2272,6 +2900,70 @@ app.delete('/api/drivers/:id', (req, res) => {
   res.json({ ok: true });
 });
 
+function mapAssetMediaForSync(mediaList = [], excludeInsurance = false) {
+  return mediaList
+    .filter((m) => m && m.url && (!excludeInsurance || m.slot !== 'insurance_document'))
+    .map((m) => ({
+      id: String(m.id),
+      slot: String(m.slot || 'photo'),
+      mediaType: m.mediaType || 'image',
+      originalFilename: m.originalFilename ? String(m.originalFilename) : undefined,
+      mimeType: m.mimeType ? String(m.mimeType) : undefined,
+      url: String(m.url),
+      uploadedAt: m.uploadedAt ? String(m.uploadedAt) : undefined,
+    }));
+}
+
+async function signSupabaseStorageUrl(sbUrl, sbKey, bucket, storagePath) {
+  if (!storagePath) return undefined;
+  try {
+    const encodedPath = String(storagePath)
+      .split('/')
+      .map((part) => encodeURIComponent(part))
+      .join('/');
+    const r = await fetch(`${sbUrl}/storage/v1/object/sign/${bucket}/${encodedPath}`, {
+      method: 'POST',
+      headers: {
+        apikey: sbKey,
+        Authorization: `Bearer ${sbKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ expiresIn: 3600 }),
+    });
+    if (!r.ok) return undefined;
+    const data = await r.json();
+    const signedPath = data?.signedURL || data?.signedUrl;
+    if (!signedPath) return undefined;
+    return signedPath.startsWith('http')
+      ? signedPath
+      : `${sbUrl}/storage/v1${signedPath}`;
+  } catch {
+    return undefined;
+  }
+}
+
+async function hydrateSupabaseMediaForSync(sbUrl, sbKey, bucket, rows = [], excludeInsurance = false) {
+  const filtered = (rows || []).filter(
+    (m) => m && m.storage_path && (!excludeInsurance || m.slot !== 'insurance_document')
+  );
+  const signed = await Promise.all(
+    filtered.map(async (m) => {
+      const url = await signSupabaseStorageUrl(sbUrl, sbKey, bucket, m.storage_path);
+      if (!url) return null;
+      return {
+        id: String(m.id),
+        slot: String(m.slot || 'photo'),
+        mediaType: m.media_type || 'image',
+        originalFilename: m.original_filename ? String(m.original_filename) : undefined,
+        mimeType: m.mime_type ? String(m.mime_type) : undefined,
+        url,
+        uploadedAt: m.uploaded_at ? String(m.uploaded_at) : undefined,
+      };
+    })
+  );
+  return signed.filter(Boolean);
+}
+
 // ============================================================================
 // JBD SMART BMS APP SYNC ENDPOINTS
 // ============================================================================
@@ -2319,6 +3011,10 @@ function buildSyncPayload(req, db, driver) {
   const hydratedBat = bat ? hydrateBattery(req, db, bat) : null;
   const hydratedChg = chg ? hydrateCharger(req, db, chg) : null;
 
+  const vehMedia = hydratedVeh ? mapAssetMediaForSync(hydratedVeh.media, true) : [];
+  const batMedia = hydratedBat ? mapAssetMediaForSync(hydratedBat.media, false) : [];
+  const chgMedia = hydratedChg ? mapAssetMediaForSync(hydratedChg.media, false) : [];
+
   return {
     found: true,
     driverId: hydrated.slickDriverId,
@@ -2330,6 +3026,9 @@ function buildSyncPayload(req, db, driver) {
     applicationStatus: hydrated.applicationStatus,
     depositStatus: hydrated.depositStatus || 'Pending',
     depositAmountInr: hydrated.depositAmountInr ?? db.depositSettings?.fixedAmountInr ?? 5000,
+    depositPaymentMethod: hydrated.depositPaymentMethod || undefined,
+    depositTransactionRef: hydrated.depositTransactionRef || undefined,
+    depositPaidAt: hydrated.depositPaidAt || undefined,
     deliveryCompany:
       hydrated.deliveryCompany === 'Other' ? hydrated.otherCompanyName : hydrated.deliveryCompany,
     workingCity: hydrated.workingCity || hydrated.city,
@@ -2354,7 +3053,8 @@ function buildSyncPayload(req, db, driver) {
           isGpsInstalled: hydratedVeh.isGpsInstalled,
           hasInsurance: hydratedVeh.hasInsurance,
           status: hydratedVeh.status,
-          photoUrl: hydratedVeh.media?.[0]?.url,
+          photoUrl: vehMedia.find((m) => m.mediaType === 'image')?.url,
+          media: vehMedia,
         }
       : null,
     assignedBattery: hydratedBat
@@ -2371,7 +3071,8 @@ function buildSyncPayload(req, db, driver) {
           chemistry: hydratedBat.chemistry,
           warrantyExpiryDate: hydratedBat.warrantyExpiryDate,
           status: hydratedBat.status,
-          photoUrl: hydratedBat.media?.[0]?.url,
+          photoUrl: batMedia.find((m) => m.mediaType === 'image')?.url,
+          media: batMedia,
         }
       : null,
     assignedCharger: hydratedChg
@@ -2387,7 +3088,8 @@ function buildSyncPayload(req, db, driver) {
           wattage: hydratedChg.wattage,
           warrantyExpiryDate: hydratedChg.warrantyExpiryDate,
           status: hydratedChg.status,
-          photoUrl: hydratedChg.media?.[0]?.url,
+          photoUrl: chgMedia.find((m) => m.mediaType === 'image')?.url,
+          media: chgMedia,
         }
       : null,
     kycSummary,
@@ -2521,9 +3223,16 @@ async function fetchFullSupabaseDriverPayload(db, cleanPhone) {
 
     let assignedVehicle = null;
     if (d.assigned_vehicle_id) {
-      const vRows = await sbGet(`vehicles?id=eq.${d.assigned_vehicle_id}&limit=1`);
+      const vRows = await sbGet(`vehicles?id=eq.${d.assigned_vehicle_id}&select=*,vehicle_media(*)&limit=1`);
       const v = vRows?.[0];
       if (v) {
+        const media = await hydrateSupabaseMediaForSync(
+          sbUrl,
+          sbKey,
+          'vehicle-media',
+          v.vehicle_media || [],
+          true
+        );
         assignedVehicle = {
           id: String(v.id),
           slickVehicleId: String(v.slick_vehicle_id),
@@ -2541,15 +3250,24 @@ async function fetchFullSupabaseDriverPayload(db, cleanPhone) {
           isGpsInstalled: Boolean(v.is_gps_installed),
           hasInsurance: Boolean(v.has_insurance),
           status: String(v.status),
+          photoUrl: media.find((m) => m.mediaType === 'image')?.url,
+          media,
         };
       }
     }
 
     let assignedBattery = null;
     if (d.assigned_battery_id) {
-      const bRows = await sbGet(`batteries?id=eq.${d.assigned_battery_id}&limit=1`);
+      const bRows = await sbGet(`batteries?id=eq.${d.assigned_battery_id}&select=*,battery_media(*)&limit=1`);
       const b = bRows?.[0];
       if (b) {
+        const media = await hydrateSupabaseMediaForSync(
+          sbUrl,
+          sbKey,
+          'battery-media',
+          b.battery_media || [],
+          false
+        );
         assignedBattery = {
           id: String(b.id),
           slickBatteryId: String(b.slick_battery_id),
@@ -2563,15 +3281,24 @@ async function fetchFullSupabaseDriverPayload(db, cleanPhone) {
           chemistry: b.chemistry || undefined,
           warrantyExpiryDate: b.warranty_expiry_date || undefined,
           status: b.status || undefined,
+          photoUrl: media.find((m) => m.mediaType === 'image')?.url,
+          media,
         };
       }
     }
 
     let assignedCharger = null;
     if (d.assigned_charger_id) {
-      const cRows = await sbGet(`chargers?id=eq.${d.assigned_charger_id}&limit=1`);
+      const cRows = await sbGet(`chargers?id=eq.${d.assigned_charger_id}&select=*,charger_media(*)&limit=1`);
       const c = cRows?.[0];
       if (c) {
+        const media = await hydrateSupabaseMediaForSync(
+          sbUrl,
+          sbKey,
+          'charger-media',
+          c.charger_media || [],
+          false
+        );
         assignedCharger = {
           id: String(c.id),
           slickChargerId: String(c.slick_charger_id),
@@ -2584,6 +3311,8 @@ async function fetchFullSupabaseDriverPayload(db, cleanPhone) {
           wattage: c.wattage || undefined,
           warrantyExpiryDate: c.warranty_expiry_date || undefined,
           status: c.status || undefined,
+          photoUrl: media.find((m) => m.mediaType === 'image')?.url,
+          media,
         };
       }
     }
@@ -2616,6 +3345,9 @@ async function fetchFullSupabaseDriverPayload(db, cleanPhone) {
       applicationStatus: String(d.application_status),
       depositStatus: d.deposit_status || 'Pending',
       depositAmountInr: d.deposit_amount_inr ? Number(d.deposit_amount_inr) : 5000,
+      depositPaymentMethod: d.deposit_payment_method || undefined,
+      depositTransactionRef: d.deposit_transaction_ref || undefined,
+      depositPaidAt: d.deposit_paid_at || undefined,
       deliveryCompany:
         d.delivery_company === 'Other' ? d.other_company_name : d.delivery_company || undefined,
       workingCity: d.working_city || d.city || undefined,

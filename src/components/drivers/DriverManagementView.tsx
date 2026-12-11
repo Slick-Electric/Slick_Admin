@@ -1,7 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Banknote,
+  BatteryCharging,
+  Bike,
+  Briefcase,
   CheckCircle2,
+  CreditCard,
   Download,
   ExternalLink,
   Eye,
@@ -9,14 +14,17 @@ import {
   Link2,
   Mail,
   MapPin,
+  Pencil,
+  PlugZap,
   RefreshCw,
-  Save,
   Search,
+  Send,
   ShieldCheck,
-  Smartphone,
   Trash2,
+  User,
   UserPlus,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import type {
@@ -31,17 +39,17 @@ import type {
   Vehicle,
 } from '../../types';
 import { api } from '../../services/api';
+import { formatReadableDate } from '../../utils/billing';
 import {
   ConfirmModal,
   EmptyState,
-  FieldLabel,
   Input,
   Select,
   StatusBadge,
   formatDate,
 } from '../ui/Common';
+import { DriverEditView } from './DriverEditView';
 import { DriverOnboardingFlow } from './DriverOnboardingFlow';
-import { DriverSubscriptionSection } from './DriverSubscriptionSection';
 
 interface DriverManagementViewProps {
   drivers: Driver[];
@@ -81,6 +89,18 @@ const DOC_LABELS: Record<DriverDocType, string> = {
   delivery_company_id: 'Delivery Company ID Card',
 };
 
+const ReadField: React.FC<{ label: string; value: React.ReactNode }> = ({
+  label,
+  value,
+}) => (
+  <div className="rounded-xl bg-slate-50 px-3.5 py-2.5">
+    <span className="text-[11px] font-medium text-slate-400 block">{label}</span>
+    <div className="text-xs font-semibold text-slate-900 mt-0.5 break-words">
+      {value}
+    </div>
+  </div>
+);
+
 export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
   drivers,
   vehicles,
@@ -92,33 +112,53 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
   onConsumeOnboardingFlag,
   onRefresh,
 }) => {
-  const [viewMode, setViewMode] = useState<'list' | 'onboarding' | 'detail'>(() => {
+  const [viewMode, setViewMode] = useState<'list' | 'onboarding' | 'detail' | 'edit'>(() => {
     if (initialOnboardingOpen) return 'onboarding';
     const saved = sessionStorage.getItem('slick_driver_view_mode');
     return saved === 'onboarding' ? 'onboarding' : 'list';
   });
 
   React.useEffect(() => {
-    if (viewMode !== 'detail') {
+    if (viewMode !== 'detail' && viewMode !== 'edit') {
       sessionStorage.setItem('slick_driver_view_mode', viewMode);
     }
   }, [viewMode]);
+
   const [selectedDriverId, setSelectedDriverId] = useState<string | null>(null);
+  const [detailTab, setDetailTab] = useState<
+    'vehicle' | 'subscription' | 'deposit' | 'profile'
+  >('vehicle');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [companyFilter, setCompanyFilter] = useState('ALL');
   const [deleteTarget, setDeleteTarget] = useState<Driver | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [depositActionMsg, setDepositActionMsg] = useState<string | null>(null);
-  const [driverEmailInput, setDriverEmailInput] = useState('');
-  const [showEmailPrompt, setShowEmailPrompt] = useState(false);
-  const [mapUrlInput, setMapUrlInput] = useState('');
-  const [savingMapUrl, setSavingMapUrl] = useState(false);
-  const [mapSaveMsg, setMapSaveMsg] = useState<string | null>(null);
-  const [previewDoc, setPreviewDoc] = useState<{ title: string; url: string; mime?: string } | null>(
-    null
-  );
+  const [savedBanner, setSavedBanner] = useState<string | null>(null);
+  const [collectOpen, setCollectOpen] = useState(false);
+  const [collectMode, setCollectMode] = useState<'cash' | 'online'>('cash');
+  const [cashRef, setCashRef] = useState('');
+  const [cashNotes, setCashNotes] = useState('');
+  const [onlineEmail, setOnlineEmail] = useState('');
+  const [depositBusy, setDepositBusy] = useState(false);
+  const [syncingDeposit, setSyncingDeposit] = useState(false);
+  const [depositMsg, setDepositMsg] = useState<string | null>(null);
+  const [depositError, setDepositError] = useState<string | null>(null);
+  const [lastPaymentLinkId, setLastPaymentLinkId] = useState('');
+  const [lastPaymentLinkDriverId, setLastPaymentLinkDriverId] = useState('');
+  const [lastPaymentLinkUrl, setLastPaymentLinkUrl] = useState('');
+  const [editingAsset, setEditingAsset] = useState<
+    'vehicle' | 'battery' | 'charger' | null
+  >(null);
+  const [assetDraftId, setAssetDraftId] = useState('');
+  const [assetBusy, setAssetBusy] = useState(false);
+  const [mapConnecting, setMapConnecting] = useState(false);
+  const [mapDraftUrl, setMapDraftUrl] = useState('');
+  const [mapBusy, setMapBusy] = useState(false);
+  const [previewDoc, setPreviewDoc] = useState<{
+    title: string;
+    url: string;
+    mime?: string;
+  } | null>(null);
 
   React.useEffect(() => {
     if (initialOnboardingOpen) {
@@ -133,16 +173,83 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
   );
 
   React.useEffect(() => {
-    setMapUrlInput(selectedDriver?.liveMapUrl || '');
-    setMapSaveMsg(null);
-  }, [selectedDriver?.id, selectedDriver?.liveMapUrl]);
+    setCollectOpen(false);
+    setCollectMode('cash');
+    setCashRef('');
+    setCashNotes('');
+    setOnlineEmail(selectedDriver?.email || '');
+    setDepositMsg(null);
+    setDepositError(null);
+    setLastPaymentLinkId(selectedDriver?.razorpayPaymentLinkId || '');
+    setLastPaymentLinkDriverId(selectedDriver?.id || '');
+    setLastPaymentLinkUrl(selectedDriver?.razorpayPaymentLinkUrl || '');
+    setEditingAsset(null);
+    setAssetDraftId('');
+    setMapConnecting(false);
+    setMapDraftUrl(selectedDriver?.liveMapUrl || '');
+  }, [selectedDriver?.id, selectedDriver?.email, selectedDriver?.razorpayPaymentLinkId, selectedDriver?.razorpayPaymentLinkUrl, selectedDriver?.liveMapUrl]);
+
+  const syncDepositFromRazorpay = React.useCallback(
+    async (silent = false) => {
+      if (!selectedDriver) return;
+      if (!silent) {
+        setSyncingDeposit(true);
+        setDepositError(null);
+      }
+      try {
+        const scopedPaymentLinkId =
+          lastPaymentLinkDriverId === selectedDriver.id ? lastPaymentLinkId : '';
+        const res = await api.syncRazorpayStatus({
+          driverId: selectedDriver.id,
+          paymentLinkId: scopedPaymentLinkId,
+        });
+        if (res.paid) {
+          setDepositMsg(
+            `Payment verified via Razorpay (${res.paymentId || 'Paid'})! Security Deposit marked Paid.`
+          );
+          setCollectOpen(false);
+          await onRefresh();
+        } else if (!silent) {
+          setDepositMsg(
+            `Current Razorpay status: ${res.status}. Customer has not completed payment yet.`
+          );
+          await onRefresh();
+        }
+      } catch (err) {
+        if (!silent) {
+          setDepositError(
+            err instanceof Error
+              ? err.message
+              : 'Unable to check payment status'
+          );
+        }
+      } finally {
+        if (!silent) setSyncingDeposit(false);
+      }
+    },
+    [selectedDriver, lastPaymentLinkId, lastPaymentLinkDriverId, onRefresh]
+  );
+
+  React.useEffect(() => {
+    const depStatus = selectedDriver?.depositStatus || 'Pending';
+    if (viewMode !== 'detail' || detailTab !== 'deposit' || !selectedDriver || depStatus !== 'Pending') {
+      return;
+    }
+    void syncDepositFromRazorpay(true);
+    const timer = setInterval(() => {
+      void syncDepositFromRazorpay(true);
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [viewMode, detailTab, selectedDriver?.id, selectedDriver?.depositStatus, syncDepositFromRazorpay]);
 
   const companies = useMemo(
     () =>
       Array.from(
         new Set(
           drivers
-            .map((d) => (d.deliveryCompany === 'Other' ? d.otherCompanyName : d.deliveryCompany))
+            .map((d) =>
+              d.deliveryCompany === 'Other' ? d.otherCompanyName : d.deliveryCompany
+            )
             .filter(Boolean)
         )
       ) as string[],
@@ -153,7 +260,8 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
     const q = search.trim().toLowerCase();
     return drivers.filter((d) => {
       if (statusFilter !== 'ALL' && d.applicationStatus !== statusFilter) return false;
-      const comp = d.deliveryCompany === 'Other' ? d.otherCompanyName : d.deliveryCompany;
+      const comp =
+        d.deliveryCompany === 'Other' ? d.otherCompanyName : d.deliveryCompany;
       if (companyFilter !== 'ALL' && comp !== companyFilter) return false;
       if (!q) return true;
       return (
@@ -165,60 +273,6 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
       );
     });
   }, [drivers, search, statusFilter, companyFilter]);
-
-  const handleUpdateDriverStatus = async (driver: Driver, applicationStatus: DriverApplicationStatus) => {
-    setBusy(true);
-    try {
-      await api.updateDriver(driver.id, { applicationStatus });
-      await onRefresh();
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleUpdateDocStatus = async (
-    driver: Driver,
-    docType: DriverDocType,
-    verificationStatus: DocumentVerificationStatus
-  ) => {
-    setBusy(true);
-    try {
-      const updatedDocs = {
-        ...driver.documents,
-        [docType]: {
-          ...driver.documents[docType],
-          verificationStatus,
-        },
-      };
-      await api.updateDriver(driver.id, { documents: updatedDocs });
-      await onRefresh();
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleAssignFleetToDriver = async (
-    driver: Driver,
-    vehicleId: string,
-    batteryId: string,
-    chargerId: string
-  ) => {
-    setBusy(true);
-    try {
-      await api.updateDriver(driver.id, {
-        assignedVehicleId: vehicleId || undefined,
-        assignedBatteryId: batteryId || undefined,
-        assignedChargerId: chargerId || undefined,
-        applicationStatus:
-          vehicleId && driver.applicationStatus === 'Vehicle Assignment Pending'
-            ? 'Active'
-            : driver.applicationStatus,
-      });
-      await onRefresh();
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
@@ -236,15 +290,57 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
     }
   };
 
+  const docPreviewModal = previewDoc && (
+    <div
+      className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+      onClick={() => setPreviewDoc(null)}
+    >
+      <div
+        className="max-w-3xl w-full rounded-2xl bg-white border border-slate-200 overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200">
+          <p className="text-sm font-semibold text-slate-950 flex items-center gap-2">
+            <FileText className="w-4 h-4 text-[#3F6212]" />
+            {previewDoc.title}
+          </p>
+          <button
+            onClick={() => setPreviewDoc(null)}
+            className="p-1 text-slate-500 hover:text-slate-950"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+        <div className="p-4 bg-black flex items-center justify-center max-h-[75vh]">
+          {previewDoc.mime?.startsWith('image/') ? (
+            <img
+              src={previewDoc.url}
+              alt={previewDoc.title}
+              className="max-h-[68vh] object-contain rounded-lg"
+            />
+          ) : (
+            <iframe
+              src={previewDoc.url}
+              title={previewDoc.title}
+              className="w-full h-[65vh] rounded-lg bg-white"
+            />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
   if (viewMode === 'onboarding') {
     return (
       <DriverOnboardingFlow
+        existingDrivers={drivers}
         depositSettings={depositSettings}
         subscriptionPlans={subscriptionPlans}
         onClose={() => setViewMode('list')}
         onSubmitted={async (created) => {
           await onRefresh();
           setSelectedDriverId(created.id);
+          setViewMode('detail');
         }}
         onRefresh={onRefresh}
       />
@@ -252,572 +348,1174 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
   }
 
   // ========================================================================
-  // DRIVER DETAIL & JBD SMART BMS APP SYNC PAGE
+  // DEDICATED EDIT DRIVER PAGE
+  // ========================================================================
+  if (viewMode === 'edit' && selectedDriver) {
+    return (
+      <>
+        <DriverEditView
+          driver={selectedDriver}
+          vehicles={vehicles}
+          batteries={batteries}
+          chargers={chargers}
+          depositSettings={depositSettings}
+          subscriptionPlans={subscriptionPlans}
+          appStatuses={APP_STATUSES}
+          docStatuses={DOC_STATUSES}
+          docLabels={DOC_LABELS}
+          onPreviewDoc={setPreviewDoc}
+          onCancel={() => setViewMode('detail')}
+          onSaved={async () => {
+            await onRefresh();
+            setSavedBanner('Driver details updated & synced.');
+            setViewMode('detail');
+          }}
+          onRefresh={onRefresh}
+        />
+        {docPreviewModal}
+      </>
+    );
+  }
+
+  // ========================================================================
+  // DRIVER READ-ONLY DETAIL PAGE
   // ========================================================================
   if (viewMode === 'detail' && selectedDriver) {
-    const assignedVehicle = vehicles.find((v) => v.id === selectedDriver.assignedVehicleId);
-    const assignedBattery = batteries.find((b) => b.id === selectedDriver.assignedBatteryId);
-    const assignedCharger = chargers.find((c) => c.id === selectedDriver.assignedChargerId);
+    const assignedVehicle = vehicles.find(
+      (v) => v.id === selectedDriver.assignedVehicleId
+    );
+    const assignedBattery = batteries.find(
+      (b) => b.id === selectedDriver.assignedBatteryId
+    );
+    const assignedCharger = chargers.find(
+      (c) => c.id === selectedDriver.assignedChargerId
+    );
+    const depStatus = selectedDriver.depositStatus || 'Pending';
+    const depAmt = Number(
+      selectedDriver.depositAmountInr ?? depositSettings.fixedAmountInr ?? 5000
+    );
+    const sub = selectedDriver.subscription || null;
+    const companyLabel =
+      selectedDriver.deliveryCompany === 'Other'
+        ? selectedDriver.otherCompanyName || '—'
+        : selectedDriver.deliveryCompany || selectedDriver.currentlyWorking || '—';
+
+    const tabs: Array<{
+      key: 'vehicle' | 'subscription' | 'deposit' | 'profile';
+      label: string;
+      icon: React.ReactNode;
+      dot?: boolean;
+    }> = [
+      { key: 'vehicle', label: 'Vehicle & Map', icon: <Bike className="w-4 h-4" /> },
+      {
+        key: 'subscription',
+        label: 'Subscription',
+        icon: <CreditCard className="w-4 h-4" />,
+        dot: sub?.paymentStatus === 'Pending' || sub?.paymentStatus === 'Overdue',
+      },
+      {
+        key: 'deposit',
+        label: 'Security Deposit',
+        icon: <Wallet className="w-4 h-4" />,
+        dot: depStatus === 'Pending',
+      },
+      { key: 'profile', label: 'Profile & KYC', icon: <ShieldCheck className="w-4 h-4" /> },
+    ];
 
     return (
-      <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => setViewMode('list')}
-              className="p-2 rounded-xl border border-slate-200 bg-white text-slate-600 hover:text-slate-950"
-            >
-              <ArrowLeft className="w-4 h-4" />
-            </button>
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-xs font-mono font-bold text-[#3F6212]">
-                  {selectedDriver.slickDriverId}
-                </span>
-                <span className="text-xs font-mono text-slate-500">
-                  ({selectedDriver.applicationId})
-                </span>
-                <StatusBadge status={selectedDriver.applicationStatus} />
+      <div className="space-y-5">
+        {/* TOP HEADER + BASIC DETAILS CARD */}
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setSavedBanner(null);
+                  setViewMode('list');
+                }}
+                className="p-2.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-600 hover:text-slate-950"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+
+              <div className="w-12 h-12 rounded-2xl bg-[#ECFCCB] text-[#3F6212] font-extrabold text-base flex items-center justify-center shrink-0 overflow-hidden">
+                {selectedDriver.profilePhotoUrl ? (
+                  <img
+                    src={selectedDriver.profilePhotoUrl}
+                    alt={selectedDriver.fullName}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  selectedDriver.fullName.slice(0, 2).toUpperCase()
+                )}
               </div>
-              <h2 className="text-xl font-bold text-slate-950 mt-0.5">{selectedDriver.fullName}</h2>
+
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-mono font-bold text-[#3F6212]">
+                    {selectedDriver.slickDriverId}
+                  </span>
+                  <span className="text-xs font-mono text-slate-400">
+                    ({selectedDriver.applicationId})
+                  </span>
+                  <StatusBadge status={selectedDriver.applicationStatus} />
+                </div>
+                <div className="flex items-center gap-3 flex-wrap mt-0.5">
+                  <h2 className="text-xl font-bold text-slate-950">
+                    {selectedDriver.fullName}
+                  </h2>
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-500">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#3F6212]" />
+                    Synced{' '}
+                    {formatDate(
+                      selectedDriver.lastAppSyncAt || selectedDriver.updatedAt
+                    )}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setSavedBanner(null);
+                  setViewMode('edit');
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold transition-colors"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                Edit Driver
+              </button>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(selectedDriver)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-red-200 bg-red-50 text-xs font-semibold text-red-700 hover:bg-red-100"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete
+              </button>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
-            <Select
-              value={selectedDriver.applicationStatus}
-              disabled={busy}
-              onChange={(e) =>
-                void handleUpdateDriverStatus(
-                  selectedDriver,
-                  e.target.value as DriverApplicationStatus
-                )
+          {/* Basic Details Strip (Read-Only) */}
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 pt-1 border-t border-slate-100">
+            <ReadField
+              label="Mobile Number"
+              value={
+                <span>
+                  {selectedDriver.mobileNumber}{' '}
+                  {selectedDriver.otpVerified && (
+                    <span className="text-[#3F6212] ml-1">✓</span>
+                  )}
+                </span>
               }
-              className="w-auto min-w-[220px]"
-            >
-              {APP_STATUSES.map((st) => (
-                <option key={st} value={st}>
-                  {st}
-                </option>
-              ))}
-            </Select>
-            <button
-              type="button"
-              onClick={() => setDeleteTarget(selectedDriver)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-red-200 bg-red-50 text-xs font-semibold text-red-700 hover:bg-red-100"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              Delete
-            </button>
+            />
+            <ReadField
+              label="Registered Email"
+              value={
+                <span>
+                  {selectedDriver.email || '—'}{' '}
+                  {selectedDriver.emailVerified && (
+                    <span className="text-[#3F6212] ml-1">✓</span>
+                  )}
+                </span>
+              }
+            />
+            <ReadField
+              label="City & Hub"
+              value={
+                selectedDriver.hubName
+                  ? `${selectedDriver.hubName} (${selectedDriver.workingCity || selectedDriver.city || '—'})`
+                  : selectedDriver.workingCity || selectedDriver.city || '—'
+              }
+            />
+            <ReadField
+              label="Delivery Company"
+              value={`${companyLabel}${
+                selectedDriver.jobRole ? ` • ${selectedDriver.jobRole}` : ''
+              }`}
+            />
           </div>
         </div>
 
-        {/* JBD Smart BMS App Sync Card */}
-        <div className="rounded-2xl border border-[#BEF264] bg-[#F7FEE7] p-5 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-[#C8F23A] text-slate-950 flex items-center justify-center">
-                <Smartphone className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-sm font-bold text-slate-950">
-                  Slick Electric (JBD Smart BMS) App Sync &amp; Fleet Assignment
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Assigning a bike &amp; JBD battery updates the rider&apos;s Profile &amp; BMS target MAC in the mobile app.
-                </p>
-              </div>
-            </div>
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#3F6212]">
-              <CheckCircle2 className="w-4 h-4" />
-              Synced {formatDate(selectedDriver.lastAppSyncAt || selectedDriver.updatedAt)}
-            </span>
+        {savedBanner && (
+          <div className="rounded-xl border border-[#BEF264] bg-[#F7FEE7] px-4 py-3 text-xs font-semibold text-[#3F6212] flex items-center justify-between">
+            <span>{savedBanner}</span>
+            <button
+              type="button"
+              onClick={() => setSavedBanner(null)}
+              className="text-slate-500 hover:text-slate-900"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
+        )}
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2">
-            {/* Deposit Payment Gate before Vehicle Assignment */}
-            {(() => {
-              const depStatus = selectedDriver.depositStatus || 'Pending';
-              const depAmt = Number(
-                selectedDriver.depositAmountInr ?? depositSettings.fixedAmountInr ?? 5000
-              );
-              const blockedByDeposit =
-                depositSettings.requireBeforeAssignment && depStatus === 'Pending';
+        {/* SEGMENTED TABS BAR */}
+        <div className="rounded-2xl bg-white border border-slate-200 p-1.5 flex flex-wrap gap-1.5 shadow-2xs">
+          {tabs.map((t) => {
+            const active = detailTab === t.key;
+            return (
+              <button
+                key={t.key}
+                type="button"
+                onClick={() => setDetailTab(t.key)}
+                className={`flex-1 min-w-[140px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-colors ${
+                  active
+                    ? 'bg-[#C8F23A] text-slate-950'
+                    : 'bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-950'
+                }`}
+              >
+                {t.icon}
+                <span>{t.label}</span>
+                {t.dot && (
+                  <span className="w-2 h-2 rounded-full bg-amber-500" />
+                )}
+              </button>
+            );
+          })}
+        </div>
 
-              return (
-                <>
-                  <div className="md:col-span-3 rounded-xl border border-slate-200 bg-white p-4 space-y-3">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <StatusBadge status={depStatus} />
-                        <div className="text-xs">
-                          <span className="font-bold text-slate-950">
-                            Security Deposit: ₹{depAmt.toLocaleString('en-IN')}
-                          </span>
-                          <span className="text-slate-500 ml-2">
-                            {blockedByDeposit
-                              ? 'Send Razorpay link to activate driver & assign vehicle, or skip.'
-                              : depStatus === 'Paid'
-                              ? `Paid via ${selectedDriver.depositPaymentMethod || 'Razorpay'}${
-                                  selectedDriver.depositTransactionRef
-                                    ? ` (${selectedDriver.depositTransactionRef})`
-                                    : ''
-                                }`
-                              : 'Deposit skipped — vehicle assignment unlocked.'}
-                          </span>
-                        </div>
-                      </div>
-                      {depStatus === 'Pending' && (
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={async () => {
-                              const email = (selectedDriver.email || driverEmailInput || '').trim();
-                              if (!email) {
-                                setShowEmailPrompt(true);
-                                return;
-                              }
-                              setBusy(true);
-                              setDepositActionMsg(null);
-                              try {
-                                const res = await api.sendDepositPaymentLink({
-                                  driverId: selectedDriver.id,
-                                  driverName: selectedDriver.fullName,
-                                  driverEmail: email,
-                                  driverPhone: selectedDriver.mobileNumber,
-                                  amountInr: depAmt,
-                                });
-                                setShowEmailPrompt(false);
-                                setDepositActionMsg(`${res.message} — Link: ${res.shortUrl}`);
-                                await onRefresh();
-                              } catch (err) {
-                                setDepositActionMsg(
-                                  err instanceof Error ? err.message : 'Failed to send deposit email'
-                                );
-                              } finally {
-                                setBusy(false);
-                              }
-                            }}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-950 text-[#C8F23A] text-xs font-bold hover:bg-slate-800"
-                          >
-                            <Mail className="w-3.5 h-3.5" />
-                            Activate &amp; Email Pay Link (₹{depAmt.toLocaleString('en-IN')})
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={async () => {
-                              setBusy(true);
-                              setDepositActionMsg(null);
-                              try {
-                                const res = await api.syncRazorpayStatus({
-                                  driverId: selectedDriver.id,
-                                  paymentLinkId: selectedDriver.razorpayPaymentLinkId || '',
-                                });
-                                setDepositActionMsg(
-                                  res.paid
-                                    ? 'Payment verified via Razorpay! Deposit marked Paid.'
-                                    : `Razorpay payment status: ${res.status}`
-                                );
-                                await onRefresh();
-                              } catch (err) {
-                                setDepositActionMsg(
-                                  err instanceof Error ? err.message : 'Unable to check Razorpay status'
-                                );
-                              } finally {
-                                setBusy(false);
-                              }
-                            }}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-semibold hover:border-slate-900"
-                          >
-                            <RefreshCw className="w-3.5 h-3.5" />
-                            Check Payment
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={async () => {
-                              setBusy(true);
-                              try {
-                                await api.updateDriverDeposit(selectedDriver.id, {
-                                  action: 'pay',
-                                  amountInr: depAmt,
-                                  paymentMethod: 'UPI',
-                                });
-                                await onRefresh();
-                              } finally {
-                                setBusy(false);
-                              }
-                            }}
-                            className="px-3 py-1.5 rounded-lg bg-[#C8F23A] text-slate-950 text-xs font-bold"
-                          >
-                            Mark Paid
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={async () => {
-                              setBusy(true);
-                              try {
-                                await api.updateDriverDeposit(selectedDriver.id, {
-                                  action: 'skip',
-                                  amountInr: depAmt,
-                                });
-                                await onRefresh();
-                              } finally {
-                                setBusy(false);
-                              }
-                            }}
-                            className="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 text-xs font-semibold hover:border-slate-900"
-                          >
-                            Skip Deposit
-                          </button>
-                        </div>
-                      )}
+        {/* ================================================================ */}
+        {/* TAB 1: VEHICLE & MAP                                             */}
+        {/* ================================================================ */}
+        {detailTab === 'vehicle' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {/* Assigned Vehicle Card */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs flex flex-col justify-between gap-3">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold uppercase tracking-wide text-slate-400">
+                      Assigned Vehicle
+                    </span>
+                    <div className="w-8 h-8 rounded-xl bg-[#ECFCCB] text-[#3F6212] flex items-center justify-center">
+                      <Bike className="w-4 h-4" />
                     </div>
-
-                    {showEmailPrompt && !selectedDriver.email && (
-                      <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-100">
-                        <Input
-                          type="email"
-                          value={driverEmailInput}
-                          onChange={(e) => setDriverEmailInput(e.target.value)}
-                          placeholder="Enter driver email to send Razorpay payment link"
-                        />
+                  </div>
+                  {editingAsset === 'vehicle' ? (
+                    <div className="space-y-2 pt-1">
+                      <Select
+                        value={assetDraftId}
+                        onChange={(e) => setAssetDraftId(e.target.value)}
+                      >
+                        <option value="">Unassigned</option>
+                        {vehicles.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.slickVehicleId} — {v.registrationNumber} ({v.brand} {v.model})
+                          </option>
+                        ))}
+                      </Select>
+                      <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          disabled={busy || !driverEmailInput.trim()}
+                          disabled={assetBusy}
                           onClick={async () => {
-                            setBusy(true);
-                            setDepositActionMsg(null);
+                            setAssetBusy(true);
                             try {
-                              const res = await api.sendDepositPaymentLink({
-                                driverId: selectedDriver.id,
-                                driverName: selectedDriver.fullName,
-                                driverEmail: driverEmailInput.trim(),
-                                driverPhone: selectedDriver.mobileNumber,
-                                amountInr: depAmt,
+                              await api.updateDriver(selectedDriver.id, {
+                                assignedVehicleId: assetDraftId || undefined,
+                                applicationStatus:
+                                  assetDraftId &&
+                                  selectedDriver.applicationStatus ===
+                                    'Vehicle Assignment Pending'
+                                    ? 'Active'
+                                    : selectedDriver.applicationStatus,
                               });
-                              setShowEmailPrompt(false);
-                              setDepositActionMsg(`${res.message} — Link: ${res.shortUrl}`);
+                              setEditingAsset(null);
+                              setSavedBanner('Assigned vehicle updated.');
                               await onRefresh();
-                            } catch (err) {
-                              setDepositActionMsg(
-                                err instanceof Error ? err.message : 'Failed to send deposit email'
-                              );
                             } finally {
-                              setBusy(false);
+                              setAssetBusy(false);
                             }
                           }}
-                          className="shrink-0 px-4 py-2 rounded-xl bg-[#C8F23A] text-slate-950 text-xs font-bold disabled:opacity-50"
+                          className="px-3 py-1.5 rounded-lg bg-[#C8F23A] text-slate-950 text-xs font-bold hover:bg-[#bef024] disabled:opacity-50"
                         >
-                          Send Email Link
+                          {assetBusy ? 'Saving...' : 'Save'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={assetBusy}
+                          onClick={() => setEditingAsset(null)}
+                          className="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 text-xs font-semibold hover:bg-slate-50"
+                        >
+                          Cancel
                         </button>
                       </div>
-                    )}
-
-                    {depositActionMsg && (
-                      <p className="text-xs font-medium text-[#3F6212] bg-[#F7FEE7] border border-[#BEF264] rounded-lg px-3 py-2 break-all">
-                        {depositActionMsg}
+                    </div>
+                  ) : assignedVehicle ? (
+                    <>
+                      <p className="text-base font-extrabold text-slate-950">
+                        {assignedVehicle.slickVehicleId}
                       </p>
-                    )}
-                  </div>
+                      <p className="text-xs font-semibold text-slate-700">
+                        {assignedVehicle.brand} {assignedVehicle.model}
+                        {assignedVehicle.variant ? ` ${assignedVehicle.variant}` : ''}
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        Reg:{' '}
+                        <span className="font-mono font-bold text-slate-800">
+                          {assignedVehicle.registrationNumber}
+                        </span>
+                      </p>
+                    </>
+                  ) : (
+                    <p className="text-xs font-medium text-slate-400 pt-1">
+                      No vehicle assigned yet.
+                    </p>
+                  )}
+                </div>
 
-                  <div>
-                    <FieldLabel
-                      label="Assigned Vehicle"
-                      hint={blockedByDeposit ? 'Pay or skip deposit first' : undefined}
-                    />
-                    <Select
-                      value={selectedDriver.assignedVehicleId || ''}
-                      disabled={busy || blockedByDeposit}
-                      onChange={(e) =>
-                        void handleAssignFleetToDriver(
-                          selectedDriver,
-                          e.target.value,
-                          selectedDriver.assignedBatteryId || '',
-                          selectedDriver.assignedChargerId || ''
-                        )
-                      }
+                {editingAsset !== 'vehicle' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAssetDraftId(selectedDriver.assignedVehicleId || '');
+                      setEditingAsset('vehicle');
+                    }}
+                    className={`w-full py-2 px-3 rounded-xl text-xs font-bold transition-colors ${
+                      assignedVehicle
+                        ? 'border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-900'
+                        : 'bg-[#C8F23A] hover:bg-[#bef024] text-slate-950'
+                    }`}
+                  >
+                    {assignedVehicle ? 'Change Vehicle' : '+ Assign Vehicle'}
+                  </button>
+                )}
+              </div>
+
+              {/* Assigned Battery Card */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs flex flex-col justify-between gap-3">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold uppercase tracking-wide text-slate-400">
+                      Assigned Battery (BMS)
+                    </span>
+                    <div className="w-8 h-8 rounded-xl bg-[#ECFCCB] text-[#3F6212] flex items-center justify-center">
+                      <BatteryCharging className="w-4 h-4" />
+                    </div>
+                  </div>
+                  {editingAsset === 'battery' ? (
+                    <div className="space-y-2 pt-1">
+                      <Select
+                        value={assetDraftId}
+                        onChange={(e) => setAssetDraftId(e.target.value)}
+                      >
+                        <option value="">Unassigned</option>
+                        {batteries.map((b) => (
+                          <option key={b.id} value={b.id}>
+                            {b.slickBatteryId} — {b.serialNumber}{' '}
+                            {b.bmsMacAddress ? `[${b.bmsMacAddress}]` : ''}
+                          </option>
+                        ))}
+                      </Select>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={assetBusy}
+                          onClick={async () => {
+                            setAssetBusy(true);
+                            try {
+                              await api.updateDriver(selectedDriver.id, {
+                                assignedBatteryId: assetDraftId || undefined,
+                              });
+                              setEditingAsset(null);
+                              setSavedBanner('Assigned battery updated.');
+                              await onRefresh();
+                            } finally {
+                              setAssetBusy(false);
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-[#C8F23A] text-slate-950 text-xs font-bold hover:bg-[#bef024] disabled:opacity-50"
+                        >
+                          {assetBusy ? 'Saving...' : 'Save'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={assetBusy}
+                          onClick={() => setEditingAsset(null)}
+                          className="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 text-xs font-semibold hover:bg-slate-50"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : assignedBattery ? (
+                    <>
+                      <p className="text-base font-extrabold text-slate-950">
+                        {assignedBattery.slickBatteryId}
+                      </p>
+                      <p className="text-xs font-mono font-bold text-[#3F6212]">
+                        {assignedBattery.bmsMacAddress || 'No BLE MAC'}
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        SN: {assignedBattery.serialNumber}
+                      </p>
+                    </>
+                  ) : (
+                    <p className="text-xs font-medium text-slate-400 pt-1">
+                      No battery assigned yet.
+                    </p>
+                  )}
+                </div>
+
+                {editingAsset !== 'battery' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAssetDraftId(selectedDriver.assignedBatteryId || '');
+                      setEditingAsset('battery');
+                    }}
+                    className={`w-full py-2 px-3 rounded-xl text-xs font-bold transition-colors ${
+                      assignedBattery
+                        ? 'border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-900'
+                        : 'bg-[#C8F23A] hover:bg-[#bef024] text-slate-950'
+                    }`}
+                  >
+                    {assignedBattery ? 'Change Battery' : '+ Assign Battery'}
+                  </button>
+                )}
+              </div>
+
+              {/* Assigned Charger Card */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs flex flex-col justify-between gap-3">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold uppercase tracking-wide text-slate-400">
+                      Assigned Charger
+                    </span>
+                    <div className="w-8 h-8 rounded-xl bg-[#ECFCCB] text-[#3F6212] flex items-center justify-center">
+                      <PlugZap className="w-4 h-4" />
+                    </div>
+                  </div>
+                  {editingAsset === 'charger' ? (
+                    <div className="space-y-2 pt-1">
+                      <Select
+                        value={assetDraftId}
+                        onChange={(e) => setAssetDraftId(e.target.value)}
+                      >
+                        <option value="">Unassigned</option>
+                        {chargers.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.slickChargerId} — {c.serialNumber}
+                          </option>
+                        ))}
+                      </Select>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={assetBusy}
+                          onClick={async () => {
+                            setAssetBusy(true);
+                            try {
+                              await api.updateDriver(selectedDriver.id, {
+                                assignedChargerId: assetDraftId || undefined,
+                              });
+                              setEditingAsset(null);
+                              setSavedBanner('Assigned charger updated.');
+                              await onRefresh();
+                            } finally {
+                              setAssetBusy(false);
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-[#C8F23A] text-slate-950 text-xs font-bold hover:bg-[#bef024] disabled:opacity-50"
+                        >
+                          {assetBusy ? 'Saving...' : 'Save'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={assetBusy}
+                          onClick={() => setEditingAsset(null)}
+                          className="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 text-xs font-semibold hover:bg-slate-50"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : assignedCharger ? (
+                    <>
+                      <p className="text-base font-extrabold text-slate-950">
+                        {assignedCharger.slickChargerId}
+                      </p>
+                      <p className="text-xs font-semibold text-slate-700">
+                        {assignedCharger.brand || 'Slick'}{' '}
+                        {assignedCharger.model || 'Charger'}
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        SN: {assignedCharger.serialNumber}
+                      </p>
+                    </>
+                  ) : (
+                    <p className="text-xs font-medium text-slate-400 pt-1">
+                      No charger assigned yet.
+                    </p>
+                  )}
+                </div>
+
+                {editingAsset !== 'charger' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAssetDraftId(selectedDriver.assignedChargerId || '');
+                      setEditingAsset('charger');
+                    }}
+                    className={`w-full py-2 px-3 rounded-xl text-xs font-bold transition-colors ${
+                      assignedCharger
+                        ? 'border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-900'
+                        : 'bg-[#C8F23A] hover:bg-[#bef024] text-slate-950'
+                    }`}
+                  >
+                    {assignedCharger ? 'Change Charger' : '+ Assign Charger'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Live Driver Map (Read-Only + Compact Connect Map Action) */}
+            <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h3 className="text-sm font-bold text-slate-950 flex items-center gap-2">
+                  <MapPin className="w-4 h-4 text-[#3F6212]" />
+                  Live Driver Map &amp; GPS Tracking
+                </h3>
+                <div className="flex items-center gap-2.5 shrink-0">
+                  {selectedDriver.liveMapUrl && !mapConnecting && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMapDraftUrl(selectedDriver.liveMapUrl || '');
+                          setMapConnecting(true);
+                        }}
+                        className="px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 hover:border-slate-900"
+                      >
+                        Change Link
+                      </button>
+                      <a
+                        href={selectedDriver.liveMapUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 text-xs font-bold text-[#3F6212] hover:underline"
+                      >
+                        Open Map in New Tab
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {mapConnecting ? (
+                <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                  <Input
+                    value={mapDraftUrl}
+                    onChange={(e) => setMapDraftUrl(e.target.value)}
+                    placeholder="Paste Ajjas / live GPS map link (https://...)"
+                  />
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={mapBusy}
+                      onClick={async () => {
+                        setMapBusy(true);
+                        try {
+                          await api.updateDriver(selectedDriver.id, {
+                            liveMapUrl: mapDraftUrl.trim(),
+                          });
+                          setMapConnecting(false);
+                          setSavedBanner('Live GPS map link saved & synced.');
+                          await onRefresh();
+                        } finally {
+                          setMapBusy(false);
+                        }
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold disabled:opacity-50"
                     >
-                      <option value="">Unassigned</option>
-                      {vehicles.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.slickVehicleId} — {v.registrationNumber} ({v.brand} {v.model})
-                        </option>
-                      ))}
-                    </Select>
+                      {mapBusy ? 'Saving...' : 'Save Map'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={mapBusy}
+                      onClick={() => setMapConnecting(false)}
+                      className="px-3.5 py-2.5 rounded-xl border border-slate-200 text-slate-600 text-xs font-semibold hover:bg-slate-50"
+                    >
+                      Cancel
+                    </button>
                   </div>
-                </>
-              );
-            })()}
-            <div>
-              <FieldLabel label="Assigned Battery (JBD BMS)" />
-              <Select
-                value={selectedDriver.assignedBatteryId || ''}
-                disabled={busy}
-                onChange={(e) =>
-                  void handleAssignFleetToDriver(
-                    selectedDriver,
-                    selectedDriver.assignedVehicleId || '',
-                    e.target.value,
-                    selectedDriver.assignedChargerId || ''
-                  )
-                }
-              >
-                <option value="">Unassigned</option>
-                {batteries.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.slickBatteryId} — {b.serialNumber}{' '}
-                    {b.bmsMacAddress ? `[${b.bmsMacAddress}]` : ''}
-                  </option>
-                ))}
-              </Select>
-            </div>
-            <div>
-              <FieldLabel label="Assigned Charger" />
-              <Select
-                value={selectedDriver.assignedChargerId || ''}
-                disabled={busy}
-                onChange={(e) =>
-                  void handleAssignFleetToDriver(
-                    selectedDriver,
-                    selectedDriver.assignedVehicleId || '',
-                    selectedDriver.assignedBatteryId || '',
-                    e.target.value
-                  )
-                }
-              >
-                <option value="">Unassigned</option>
-                {chargers.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.slickChargerId} — {c.serialNumber}
-                  </option>
-                ))}
-              </Select>
-            </div>
-
-            <DriverSubscriptionSection
-              driver={selectedDriver}
-              plans={subscriptionPlans}
-              onRefresh={onRefresh}
-            />
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1 text-xs">
-            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
-              <span className="text-slate-400">App Owner / Mobile</span>
-              <p className="text-slate-950 font-semibold mt-0.5">
-                {selectedDriver.fullName} • {selectedDriver.mobileNumber}
-              </p>
-            </div>
-            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
-              <span className="text-slate-400">Synced Vehicle Plate</span>
-              <p className="text-slate-950 font-semibold mt-0.5">
-                {assignedVehicle
-                  ? `${assignedVehicle.brand} ${assignedVehicle.model} (${assignedVehicle.registrationNumber})`
-                  : 'None assigned'}
-              </p>
-            </div>
-            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
-              <span className="text-slate-400">Synced JBD BMS MAC</span>
-              <p className="text-[#3F6212] font-mono font-semibold mt-0.5">
-                {assignedBattery?.bmsMacAddress || assignedBattery?.serialNumber || 'None paired'}
-              </p>
-              {assignedCharger && (
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  Charger: {assignedCharger.slickChargerId}
-                </p>
+                </div>
+              ) : selectedDriver.liveMapUrl ? (
+                <div className="rounded-xl overflow-hidden border border-slate-200 bg-slate-100 h-80">
+                  <iframe
+                    src={selectedDriver.liveMapUrl}
+                    title={`Live Map - ${selectedDriver.fullName}`}
+                    className="w-full h-full border-0"
+                    allowFullScreen
+                  />
+                </div>
+              ) : (
+                <div className="rounded-xl bg-slate-50 px-4 py-5 flex flex-col sm:flex-row items-center justify-between gap-3">
+                  <p className="text-xs text-slate-500">
+                    No live GPS tracking map connected yet.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMapDraftUrl('');
+                      setMapConnecting(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold shrink-0"
+                  >
+                    <MapPin className="w-3.5 h-3.5" />
+                    Connect Map
+                  </button>
+                </div>
               )}
             </div>
           </div>
-        </div>
+        )}
 
-        {/* Live Driver Map Link & Embedded Live Map */}
-        <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div>
-              <h3 className="text-base font-bold text-slate-950 flex items-center gap-2">
-                <MapPin className="w-4 h-4 text-[#3F6212]" />
-                Live Driver Map &amp; GPS Tracking Link
-              </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Paste this driver&apos;s Ajjas / live GPS map link. It renders here and syncs directly to their Slick Driver app upon login.
-              </p>
+        {/* ================================================================ */}
+        {/* TAB 2: SUBSCRIPTION                                              */}
+        {/* ================================================================ */}
+        {detailTab === 'subscription' && (
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#ECFCCB] text-[#3F6212] flex items-center justify-center">
+                  <CreditCard className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-950">
+                    Subscription Plan &amp; Billing
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Current active subscription cycle synced with Slick Driver app.
+                  </p>
+                </div>
+              </div>
+              {sub && <StatusBadge status={sub.paymentStatus} />}
             </div>
-            {selectedDriver.liveMapUrl && (
-              <a
-                href={selectedDriver.liveMapUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 text-xs font-bold text-[#3F6212] hover:underline shrink-0"
-              >
-                Open Map in New Tab
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
+
+            {sub ? (
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                <ReadField
+                  label="Subscription Plan"
+                  value={
+                    <>
+                      <span>{sub.planName}</span>
+                      <span className="block text-[11px] font-normal text-slate-500">
+                        {sub.cycleScheduleLabel || sub.frequency}
+                      </span>
+                    </>
+                  }
+                />
+                <ReadField
+                  label="Cycle Period"
+                  value={
+                    <>
+                      <span>
+                        {formatReadableDate(sub.cycleStartDate)} →{' '}
+                        {formatReadableDate(sub.cycleEndDate)}
+                      </span>
+                      <span className="block text-[11px] font-normal text-slate-500">
+                        {sub.activeDays} / {sub.cycleTotalDays} day(s)
+                        {sub.isProrated ? ' • Prorated' : ''}
+                      </span>
+                    </>
+                  }
+                />
+                <ReadField
+                  label="Cycle Amount"
+                  value={
+                    <>
+                      <span className="text-sm font-extrabold text-slate-950">
+                        ₹{Number(sub.finalPayableInr || 0).toLocaleString('en-IN')}
+                      </span>
+                      <span className="block text-[11px] font-normal text-slate-500">
+                        Base ₹{sub.baseAmountInr}
+                        {sub.gstEnabled ? ` + ${sub.gstPercent}% GST` : ''}
+                        {sub.penaltyAmountInr > 0
+                          ? ` + ₹${sub.penaltyAmountInr} fee`
+                          : ''}
+                      </span>
+                    </>
+                  }
+                />
+                <ReadField
+                  label="Grace Period"
+                  value={`${sub.gracePeriodHours || 0} hours`}
+                />
+                <ReadField
+                  label="Penalty Rule"
+                  value={
+                    sub.penaltyValue && sub.penaltyValue > 0
+                      ? sub.penaltyType === 'percentage'
+                        ? `${sub.penaltyValue}% (${sub.penaltyFrequency === 'per_day' ? 'per day' : 'one-time'})`
+                        : `₹${sub.penaltyValue} (${sub.penaltyFrequency === 'per_day' ? 'per day' : 'one-time'})`
+                      : 'None'
+                  }
+                />
+                <ReadField
+                  label="Payment Status"
+                  value={
+                    <>
+                      <span>
+                        {sub.paymentStatus === 'Paid'
+                          ? `${sub.paymentMethod || 'Paid'}${
+                              sub.transactionRef ? ` (${sub.transactionRef})` : ''
+                            }`
+                          : sub.paymentStatus}
+                      </span>
+                      {sub.paidAt && (
+                        <span className="block text-[11px] font-normal text-slate-500">
+                          Paid {formatReadableDate(sub.paidAt.slice(0, 10))}
+                        </span>
+                      )}
+                    </>
+                  }
+                />
+              </div>
+            ) : (
+              <div className="rounded-xl bg-slate-50 px-4 py-6 text-center text-xs text-slate-500">
+                No subscription plan assigned yet. Click{' '}
+                <strong>Edit Driver</strong> to assign a plan.
+              </div>
             )}
           </div>
+        )}
 
-          <div className="flex flex-col sm:flex-row gap-2.5">
-            <Input
-              value={mapUrlInput}
-              onChange={(e) => {
-                setMapUrlInput(e.target.value);
-                setMapSaveMsg(null);
-              }}
-              placeholder="https://community.ajjas.com/tlshared/?tkn=..."
-            />
-            <button
-              type="button"
-              disabled={savingMapUrl}
-              onClick={async () => {
-                setSavingMapUrl(true);
-                setMapSaveMsg(null);
-                try {
-                  await api.updateDriver(selectedDriver.id, {
-                    liveMapUrl: mapUrlInput.trim(),
-                  });
-                  await onRefresh();
-                  setMapSaveMsg('Live map link saved & synced to Slick Driver app.');
-                } catch (err) {
-                  setMapSaveMsg(
-                    err instanceof Error ? err.message : 'Failed to save map link'
-                  );
-                } finally {
-                  setSavingMapUrl(false);
+        {/* ================================================================ */}
+        {/* TAB 3: SECURITY DEPOSIT (With Collect -> Cash / Online Email)    */}
+        {/* ================================================================ */}
+        {detailTab === 'deposit' && (
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#ECFCCB] text-[#3F6212] flex items-center justify-center">
+                  <Wallet className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-base font-bold text-slate-950">
+                      Security Deposit
+                    </h3>
+                    <StatusBadge status={depStatus} />
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {depStatus === 'Paid'
+                      ? `Collected via ${selectedDriver.depositPaymentMethod || 'Razorpay'}${
+                          selectedDriver.depositTransactionRef
+                            ? ` • Ref: ${selectedDriver.depositTransactionRef}`
+                            : ''
+                        }`
+                      : depStatus === 'Skipped'
+                      ? 'Deposit skipped by admin.'
+                      : 'Collect deposit in Cash or send an Online payment link to the customer email.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2.5 shrink-0">
+                <div className="text-right mr-1">
+                  <span className="text-[11px] font-medium text-slate-400 block">
+                    Deposit Amount
+                  </span>
+                  <span className="text-lg font-extrabold text-slate-950">
+                    ₹{depAmt.toLocaleString('en-IN')}
+                  </span>
+                </div>
+                {depStatus === 'Pending' && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={depositBusy || syncingDeposit}
+                      onClick={() => void syncDepositFromRazorpay(false)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-white border border-slate-200 hover:border-slate-900 text-slate-800 text-xs font-bold transition-colors disabled:opacity-50"
+                      title="Check Razorpay for completed payments"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${syncingDeposit ? 'animate-spin' : ''}`} />
+                      {syncingDeposit ? 'Checking...' : 'Check Status'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOnlineEmail(selectedDriver.email || '');
+                        setDepositError(null);
+                        setCollectOpen((prev) => !prev);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold transition-colors"
+                    >
+                      <Wallet className="w-4 h-4" />
+                      Collect Deposit
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Payment Link Status / Messages */}
+            {depositMsg && (
+              <div className="rounded-xl border border-[#BEF264] bg-[#F7FEE7] px-4 py-3 text-xs font-semibold text-[#3F6212] space-y-1.5">
+                <p>{depositMsg}</p>
+                {lastPaymentLinkUrl && (
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <a
+                      href={lastPaymentLinkUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-xs font-bold underline"
+                    >
+                      Open Payment Link
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                    <button
+                      type="button"
+                      disabled={depositBusy || syncingDeposit}
+                      onClick={() => void syncDepositFromRazorpay(false)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-800 text-xs font-bold hover:border-slate-900 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${syncingDeposit ? 'animate-spin' : ''}`} />
+                      Check Payment Status
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {depositError && (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-semibold text-red-700">
+                {depositError}
+              </div>
+            )}
+
+            {/* Collect Deposit Panel: Cash or Online */}
+            {collectOpen && depStatus === 'Pending' && (
+              <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h4 className="text-sm font-bold text-slate-950">
+                      Choose Payment Type
+                    </h4>
+                    <p className="text-xs text-slate-500">
+                      Collect ₹{depAmt.toLocaleString('en-IN')} in Cash or email a Razorpay payment link.
+                    </p>
+                  </div>
+                  <div className="inline-flex rounded-xl bg-white border border-slate-200 p-1 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCollectMode('cash');
+                        setDepositError(null);
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors ${
+                        collectMode === 'cash'
+                          ? 'bg-[#C8F23A] text-slate-950'
+                          : 'text-slate-600 hover:text-slate-950'
+                      }`}
+                    >
+                      <Banknote className="w-3.5 h-3.5" />
+                      Cash
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCollectMode('online');
+                        setDepositError(null);
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors ${
+                        collectMode === 'online'
+                          ? 'bg-[#C8F23A] text-slate-950'
+                          : 'text-slate-600 hover:text-slate-950'
+                      }`}
+                    >
+                      <Mail className="w-3.5 h-3.5" />
+                      Online (Email Link)
+                    </button>
+                  </div>
+                </div>
+
+                {collectMode === 'cash' ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                    <div>
+                      <span className="text-[11px] font-semibold text-slate-600 block mb-1">
+                        Receipt / Reference (Optional)
+                      </span>
+                      <Input
+                        value={cashRef}
+                        onChange={(e) => setCashRef(e.target.value)}
+                        placeholder="e.g. Receipt #104"
+                      />
+                    </div>
+                    <div>
+                      <span className="text-[11px] font-semibold text-slate-600 block mb-1">
+                        Notes (Optional)
+                      </span>
+                      <Input
+                        value={cashNotes}
+                        onChange={(e) => setCashNotes(e.target.value)}
+                        placeholder="Collected at hub"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={depositBusy}
+                      onClick={async () => {
+                        setDepositBusy(true);
+                        setDepositError(null);
+                        try {
+                          await api.updateDriverDeposit(selectedDriver.id, {
+                            action: 'pay',
+                            amountInr: depAmt,
+                            paymentMethod: 'Cash',
+                            transactionRef: cashRef.trim() || undefined,
+                            notes: cashNotes.trim() || 'Cash collected at hub',
+                          });
+                          setCollectOpen(false);
+                          setDepositMsg(
+                            `Cash deposit ₹${depAmt.toLocaleString('en-IN')} collected and marked Paid.`
+                          );
+                          await onRefresh();
+                        } catch (err) {
+                          setDepositError(
+                            err instanceof Error
+                              ? err.message
+                              : 'Failed to mark cash deposit paid'
+                          );
+                        } finally {
+                          setDepositBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-950 text-[#C8F23A] text-xs font-bold hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      {depositBusy
+                        ? 'Recording...'
+                        : `Confirm Cash ₹${depAmt.toLocaleString('en-IN')}`}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                    <div className="sm:col-span-2">
+                      <span className="text-[11px] font-semibold text-slate-600 block mb-1">
+                        Customer Registered Email
+                      </span>
+                      <Input
+                        type="email"
+                        value={onlineEmail}
+                        onChange={(e) => setOnlineEmail(e.target.value)}
+                        placeholder="customer@email.com"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={depositBusy || !onlineEmail.trim()}
+                      onClick={async () => {
+                        setDepositBusy(true);
+                        setDepositError(null);
+                        setDepositMsg(null);
+                        try {
+                          const res = await api.sendDepositPaymentLink({
+                            driverId: selectedDriver.id,
+                            driverName: selectedDriver.fullName,
+                            driverEmail: onlineEmail.trim(),
+                            driverPhone: selectedDriver.mobileNumber,
+                            amountInr: depAmt,
+                          });
+                          setLastPaymentLinkId(res.paymentLinkId);
+                          setLastPaymentLinkDriverId(selectedDriver.id);
+                          setLastPaymentLinkUrl(res.shortUrl);
+                          setDepositMsg(
+                            `Payment email sent to ${onlineEmail.trim()}! Customer can click the link in their email to pay ₹${depAmt.toLocaleString('en-IN')}.`
+                          );
+                          await onRefresh();
+                        } catch (err) {
+                          setDepositError(
+                            err instanceof Error
+                              ? err.message
+                              : 'Failed to send Razorpay payment email'
+                          );
+                        } finally {
+                          setDepositBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-950 text-[#C8F23A] text-xs font-bold hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      {depositBusy ? 'Sending Email...' : 'Send Payment Email'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Deposit Summary Tiles */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
+              <ReadField label="Status" value={depStatus} />
+              <ReadField
+                label="Amount"
+                value={`₹${depAmt.toLocaleString('en-IN')}`}
+              />
+              <ReadField
+                label="Payment Method"
+                value={selectedDriver.depositPaymentMethod || '—'}
+              />
+              <ReadField
+                label="Paid On"
+                value={
+                  selectedDriver.depositPaidAt
+                    ? formatDate(selectedDriver.depositPaidAt)
+                    : '—'
                 }
-              }}
-              className="shrink-0 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold disabled:opacity-50"
-            >
-              <Save className="w-3.5 h-3.5" />
-              {savingMapUrl ? 'Saving...' : 'Save Map Link'}
-            </button>
-          </div>
-
-          {mapSaveMsg && (
-            <p className="text-xs font-semibold text-[#3F6212] bg-[#F7FEE7] border border-[#BEF264] rounded-lg px-3 py-2">
-              {mapSaveMsg}
-            </p>
-          )}
-
-          {selectedDriver.liveMapUrl ? (
-            <div className="rounded-xl overflow-hidden border border-slate-200 bg-slate-100 h-80">
-              <iframe
-                src={selectedDriver.liveMapUrl}
-                title={`Live Map - ${selectedDriver.fullName}`}
-                className="w-full h-full border-0"
-                allowFullScreen
               />
             </div>
-          ) : (
-            <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-8 text-center text-xs text-slate-500">
-              No live map link assigned yet. Paste an Ajjas tracking URL above and click Save Map Link.
-            </div>
-          )}
-        </div>
-
-        {/* Driver Onboarding Profile Details */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-3">
-            <h3 className="text-sm font-bold text-slate-950">Personal &amp; Address Information</h3>
-            <dl className="grid grid-cols-2 gap-y-2 text-xs">
-              <dt className="text-slate-400">Mobile (+91)</dt>
-              <dd className="text-slate-950 font-semibold">
-                {selectedDriver.mobileNumber}{' '}
-                {selectedDriver.otpVerified && (
-                  <span className="text-[#3F6212] ml-1">✓ OTP Verified</span>
-                )}
-              </dd>
-              <dt className="text-slate-400">Email</dt>
-              <dd className="text-slate-950 font-semibold">
-                {selectedDriver.email || '—'}{' '}
-                {selectedDriver.emailVerified && (
-                  <span className="text-[#3F6212] ml-1">✓ Verified</span>
-                )}
-              </dd>
-              <dt className="text-slate-400">Alternate Mobile</dt>
-              <dd className="text-slate-700">{selectedDriver.alternateMobile || '—'}</dd>
-              <dt className="text-slate-400">DOB / Gender</dt>
-              <dd className="text-slate-700">
-                {formatDate(selectedDriver.dateOfBirth)} • {selectedDriver.gender || '—'}
-              </dd>
-              <dt className="text-slate-400">Residential Address</dt>
-              <dd className="text-slate-700">
-                {selectedDriver.residentialAddress || '—'} ({selectedDriver.city || '—'},{' '}
-                {selectedDriver.state || '—'} {selectedDriver.pinCode || ''})
-              </dd>
-              <dt className="text-slate-400">Emergency Contact</dt>
-              <dd className="text-slate-700">
-                {selectedDriver.emergencyContactName || '—'} (
-                {selectedDriver.emergencyContactNumber || '—'})
-              </dd>
-            </dl>
           </div>
+        )}
 
-          <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-3">
-            <h3 className="text-sm font-bold text-slate-950">
-              Employment, Location &amp; Delivery Work
-            </h3>
-            <dl className="grid grid-cols-2 gap-y-2 text-xs">
-              <dt className="text-slate-400">Delivery Company</dt>
-              <dd className="text-slate-950 font-semibold">
-                {selectedDriver.deliveryCompany === 'Other'
-                  ? selectedDriver.otherCompanyName
-                  : selectedDriver.deliveryCompany || selectedDriver.currentlyWorking || '—'}
-              </dd>
-              <dt className="text-slate-400">Partner ID / Role</dt>
-              <dd className="text-slate-700">
-                {selectedDriver.employeePartnerId || '—'} • {selectedDriver.jobRole || '—'}
-              </dd>
-              <dt className="text-slate-400">Working Hub</dt>
-              <dd className="text-slate-700">
-                {selectedDriver.hubName || '—'} ({selectedDriver.workingCity || '—'},{' '}
-                {selectedDriver.workingState || '—'})
-              </dd>
-              <dt className="text-slate-400">Work Type / Shift</dt>
-              <dd className="text-slate-700">
-                {selectedDriver.deliveryWorkType || '—'} • {selectedDriver.preferredShift || '—'}
-              </dd>
-              <dt className="text-slate-400">Driving Licence</dt>
-              <dd className="text-slate-700">
-                {selectedDriver.hasValidDl ? selectedDriver.dlNumber || 'Valid DL' : 'No Valid DL'} •{' '}
-                {selectedDriver.currentVehicleType || '—'}
-              </dd>
-            </dl>
-          </div>
-        </div>
-
-        {/* KYC Documents Verification Console */}
-        <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-4">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-[#3F6212]" />
-            <h3 className="text-base font-bold text-slate-950">KYC &amp; Document Verification</h3>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {(Object.keys(DOC_LABELS) as DriverDocType[]).map((docKey) => {
-              const doc = selectedDriver.documents?.[docKey];
-              return (
-                <div
-                  key={docKey}
-                  className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <p className="text-sm font-semibold text-slate-950">{DOC_LABELS[docKey]}</p>
-                      <p className="text-xs text-slate-400">
-                        {doc?.originalFilename || 'No file uploaded'}
-                      </p>
-                    </div>
-                    <StatusBadge status={doc?.verificationStatus || 'Not Uploaded'} />
+        {/* ================================================================ */}
+        {/* TAB 4: PROFILE & KYC                                             */}
+        {/* ================================================================ */}
+        {detailTab === 'profile' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-3.5">
+                <div className="flex items-center gap-2">
+                  <User className="w-4 h-4 text-[#3F6212]" />
+                  <h3 className="text-sm font-bold text-slate-950">
+                    Personal &amp; Address Information
+                  </h3>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <ReadField
+                    label="Mobile (+91)"
+                    value={
+                      <span>
+                        {selectedDriver.mobileNumber}{' '}
+                        {selectedDriver.otpVerified && (
+                          <span className="text-[#3F6212] ml-1">✓ Verified</span>
+                        )}
+                      </span>
+                    }
+                  />
+                  <ReadField
+                    label="Email"
+                    value={
+                      <span>
+                        {selectedDriver.email || '—'}{' '}
+                        {selectedDriver.emailVerified && (
+                          <span className="text-[#3F6212] ml-1">✓ Verified</span>
+                        )}
+                      </span>
+                    }
+                  />
+                  <ReadField
+                    label="Alternate Mobile"
+                    value={selectedDriver.alternateMobile || '—'}
+                  />
+                  <ReadField
+                    label="DOB / Gender"
+                    value={`${formatDate(selectedDriver.dateOfBirth)} • ${
+                      selectedDriver.gender || '—'
+                    }`}
+                  />
+                  <div className="sm:col-span-2">
+                    <ReadField
+                      label="Residential Address"
+                      value={`${selectedDriver.residentialAddress || '—'} (${
+                        selectedDriver.city || '—'
+                      }, ${selectedDriver.state || '—'} ${
+                        selectedDriver.pinCode || ''
+                      })`}
+                    />
                   </div>
+                  <div className="sm:col-span-2">
+                    <ReadField
+                      label="Emergency Contact"
+                      value={`${selectedDriver.emergencyContactName || '—'} (${
+                        selectedDriver.emergencyContactNumber || '—'
+                      })`}
+                    />
+                  </div>
+                </div>
+              </div>
 
-                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200">
-                    <div className="flex items-center gap-1.5">
+              <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-3.5">
+                <div className="flex items-center gap-2">
+                  <Briefcase className="w-4 h-4 text-[#3F6212]" />
+                  <h3 className="text-sm font-bold text-slate-950">
+                    Employment, Location &amp; Delivery Work
+                  </h3>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <ReadField
+                    label="Delivery Company"
+                    value={companyLabel}
+                  />
+                  <ReadField
+                    label="Partner ID / Role"
+                    value={`${selectedDriver.employeePartnerId || '—'} • ${
+                      selectedDriver.jobRole || '—'
+                    }`}
+                  />
+                  <div className="sm:col-span-2">
+                    <ReadField
+                      label="Working Hub"
+                      value={`${selectedDriver.hubName || '—'} (${
+                        selectedDriver.workingCity || '—'
+                      }, ${selectedDriver.workingState || '—'})`}
+                    />
+                  </div>
+                  <ReadField
+                    label="Work Type / Shift"
+                    value={`${selectedDriver.deliveryWorkType || '—'} • ${
+                      selectedDriver.preferredShift || '—'
+                    }`}
+                  />
+                  <ReadField
+                    label="Driving Licence"
+                    value={`${
+                      selectedDriver.hasValidDl
+                        ? selectedDriver.dlNumber || 'Valid DL'
+                        : 'No Valid DL'
+                    } • ${selectedDriver.currentVehicleType || '—'}`}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-4">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-[#3F6212]" />
+                <h3 className="text-sm font-bold text-slate-950">
+                  KYC &amp; Document Verification
+                </h3>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {(Object.keys(DOC_LABELS) as DriverDocType[]).map((docKey) => {
+                  const doc = selectedDriver.documents?.[docKey];
+                  return (
+                    <div
+                      key={docKey}
+                      className="rounded-xl bg-slate-50 p-4 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <p className="text-sm font-semibold text-slate-950">
+                            {DOC_LABELS[docKey]}
+                          </p>
+                          <StatusBadge
+                            status={doc?.verificationStatus || 'Not Uploaded'}
+                          />
+                        </div>
+                        <p className="text-xs text-slate-400 truncate mt-1">
+                          {doc?.originalFilename || 'No file uploaded'}
+                        </p>
+                      </div>
+
                       {doc?.url && (
-                        <>
+                        <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
                             onClick={() =>
@@ -827,7 +1525,7 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                                 mime: doc.mimeType,
                               })
                             }
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-700 hover:text-slate-950"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-700 hover:text-slate-950"
                           >
                             <Eye className="w-3.5 h-3.5" />
                             Preview
@@ -835,78 +1533,21 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                           <a
                             href={`${doc.url}&download=1`}
                             download={doc.originalFilename}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-700 hover:text-[#3F6212]"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-700 hover:text-[#3F6212]"
                           >
                             <Download className="w-3.5 h-3.5" />
                           </a>
-                        </>
+                        </div>
                       )}
                     </div>
-
-                    <Select
-                      value={doc?.verificationStatus || 'Not Uploaded'}
-                      disabled={busy}
-                      onChange={(e) =>
-                        void handleUpdateDocStatus(
-                          selectedDriver,
-                          docKey,
-                          e.target.value as DocumentVerificationStatus
-                        )
-                      }
-                      className="w-auto text-xs py-1.5"
-                    >
-                      {DOC_STATUSES.map((st) => (
-                        <option key={st} value={st}>
-                          {st}
-                        </option>
-                      ))}
-                    </Select>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {previewDoc && (
-          <div
-            className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
-            onClick={() => setPreviewDoc(null)}
-          >
-            <div
-              className="max-w-3xl w-full rounded-2xl bg-white border border-slate-200 overflow-hidden"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200">
-                <p className="text-sm font-semibold text-slate-950 flex items-center gap-2">
-                  <FileText className="w-4 h-4 text-[#3F6212]" />
-                  {previewDoc.title}
-                </p>
-                <button
-                  onClick={() => setPreviewDoc(null)}
-                  className="p-1 text-slate-500 hover:text-slate-950"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-              <div className="p-4 bg-black flex items-center justify-center max-h-[75vh]">
-                {previewDoc.mime?.startsWith('image/') ? (
-                  <img
-                    src={previewDoc.url}
-                    alt={previewDoc.title}
-                    className="max-h-[68vh] object-contain rounded-lg"
-                  />
-                ) : (
-                  <iframe
-                    src={previewDoc.url}
-                    title={previewDoc.title}
-                    className="w-full h-[65vh] rounded-lg bg-white"
-                  />
-                )}
+                  );
+                })}
               </div>
             </div>
           </div>
         )}
+
+        {docPreviewModal}
 
         <ConfirmModal
           open={Boolean(deleteTarget)}
@@ -1001,7 +1642,9 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                   const veh = vehicles.find((v) => v.id === d.assignedVehicleId);
                   const bat = batteries.find((b) => b.id === d.assignedBatteryId);
                   const docs = Object.values(d.documents || {});
-                  const verifiedCount = docs.filter((x) => x.verificationStatus === 'Verified').length;
+                  const verifiedCount = docs.filter(
+                    (x) => x.verificationStatus === 'Verified'
+                  ).length;
 
                   return (
                     <tr key={d.id} className="hover:bg-slate-50/70">
@@ -1024,13 +1667,16 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                             : d.deliveryCompany || d.currentlyWorking || '—'}
                         </div>
                         <div className="text-[11px] text-slate-400">
-                          {d.workingCity || d.city || '—'} {d.hubName ? `• ${d.hubName}` : ''}
+                          {d.workingCity || d.city || '—'}{' '}
+                          {d.hubName ? `• ${d.hubName}` : ''}
                         </div>
                       </td>
                       <td className="py-3.5 px-4">
                         {veh ? (
                           <div>
-                            <div className="text-slate-950 font-medium">{veh.registrationNumber}</div>
+                            <div className="text-slate-950 font-medium">
+                              {veh.registrationNumber}
+                            </div>
                             <div className="text-[11px] font-mono text-[#3F6212]">
                               {bat?.bmsMacAddress || bat?.slickBatteryId || 'No BMS'}
                             </div>
@@ -1068,12 +1714,25 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                             type="button"
                             onClick={() => {
                               setSelectedDriverId(d.id);
+                              setSavedBanner(null);
                               setViewMode('detail');
                             }}
                             className="p-1.5 rounded-lg text-slate-500 hover:text-[#3F6212] hover:bg-slate-100"
-                            title="View / Verify / Assign"
+                            title="View Driver Details"
                           >
                             <Eye className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedDriverId(d.id);
+                              setSavedBanner(null);
+                              setViewMode('edit');
+                            }}
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-950 hover:bg-slate-100"
+                            title="Edit Driver"
+                          >
+                            <Pencil className="w-4 h-4" />
                           </button>
                           <button
                             type="button"

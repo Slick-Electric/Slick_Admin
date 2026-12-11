@@ -22,6 +22,7 @@ import {
 import { ComponentAssignmentPanel } from './AssignmentPanel';
 
 interface ChargersTabProps {
+  navSeq?: number;
   chargers: Charger[];
   vehicles: Vehicle[];
   batteries: Battery[];
@@ -37,6 +38,7 @@ const REQUIRED_CHARGER_PHOTOS = [
 ] as const;
 
 export const ChargersTab: React.FC<ChargersTabProps> = ({
+  navSeq = 0,
   chargers,
   vehicles,
   batteries,
@@ -47,6 +49,13 @@ export const ChargersTab: React.FC<ChargersTabProps> = ({
     const saved = sessionStorage.getItem('slick_chargers_tab_mode');
     return saved === 'create' ? 'create' : 'list';
   });
+  const lastNavSeqRef = React.useRef(navSeq);
+  React.useEffect(() => {
+    if (navSeq !== lastNavSeqRef.current) {
+      lastNavSeqRef.current = navSeq;
+      setMode('list');
+    }
+  }, [navSeq]);
   React.useEffect(() => {
     if (mode === 'list' || mode === 'create') {
       sessionStorage.setItem('slick_chargers_tab_mode', mode);
@@ -213,13 +222,6 @@ export const ChargersTab: React.FC<ChargersTabProps> = ({
     ) {
       setFormError(`Duplicate Charger Identification Number: ${normIdent} already exists.`);
       return;
-    }
-
-    for (const reqSlot of REQUIRED_CHARGER_PHOTOS) {
-      if (!stagedMedia[reqSlot.key] || stagedMedia[reqSlot.key].length === 0) {
-        setFormError(`Required photo missing: ${reqSlot.label}.`);
-        return;
-      }
     }
 
     setSaving(true);
@@ -549,19 +551,18 @@ export const ChargersTab: React.FC<ChargersTabProps> = ({
         {/* Charger Media */}
         <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-6">
           <h3 className="text-sm font-bold text-[#3F6212] uppercase tracking-wider">
-            2. Charger Media – Photos &amp; Videos
+            2. Charger Media – Photos &amp; Videos (Optional)
           </h3>
 
           <div className="space-y-3">
             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-600">
-              Photos Section
+              Photos Section (Optional)
             </h4>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
               {REQUIRED_CHARGER_PHOTOS.map((slot) => (
                 <SlotDropzone
                   key={slot.key}
                   label={slot.label}
-                  required
                   acceptKind="image"
                   items={stagedMedia[slot.key] || []}
                   onAddFiles={(files) => addSlotFiles(slot.key, files, false)}
@@ -675,8 +676,8 @@ export const ChargersTab: React.FC<ChargersTabProps> = ({
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-bold text-slate-950">Chargers</h2>
-          <p className="text-sm text-slate-500">
+          <h1 className="text-2xl font-bold text-slate-950">Chargers</h1>
+          <p className="text-sm text-slate-500 mt-0.5">
             Manage all chargers registered under Slick Electric.
           </p>
         </div>

@@ -234,6 +234,13 @@ export interface DepositSettings {
   updatedAt: string;
 }
 
+export interface TermsSettings {
+  id: string;
+  title: string;
+  content: string;
+  updatedAt: string;
+}
+
 export interface Driver {
   id: string;
   slickDriverId: string;
@@ -383,4 +390,32 @@ export interface SyncedDriverPayload {
   };
   subscription?: DriverSubscription | null;
   updatedAt?: string;
+}
+
+export type DriverRequestKind = 'service' | 'leave';
+export type DriverRequestStatus =
+  | 'Pending'
+  | 'In Progress'
+  | 'Approved'
+  | 'Completed'
+  | 'Rejected';
+
+export interface DriverRequestRecord {
+  id: string;
+  kind: DriverRequestKind;
+  driverId?: string;
+  slickDriverId?: string;
+  driverName: string;
+  driverPhone: string;
+  driverEmail?: string;
+  vehicleRegNo?: string;
+  title: string;
+  details?: string;
+  fromDate?: string;
+  toDate?: string;
+  status: DriverRequestStatus;
+  adminNote?: string;
+  reviewedAt?: string;
+  createdAt: string;
+  updatedAt: string;
 }

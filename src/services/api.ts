@@ -4,10 +4,13 @@ import type {
   ComponentAssignment,
   DepositSettings,
   Driver,
+  DriverRequestRecord,
+  DriverRequestStatus,
   DriverSubscription,
   MediaRecord,
   SubscriptionPlan,
   SyncedDriverPayload,
+  TermsSettings,
   Vehicle,
 } from '../types';
 import { isSupabaseConfigured } from '../lib/supabase';
@@ -32,12 +35,14 @@ import {
   sbGetDrivers,
   sbGetSubscriptionPlans,
   sbGetSyncedDrivers,
+  sbGetTermsSettings,
   sbGetVehicles,
   sbRemoveComponent,
   sbUpdateBattery,
   sbUpdateCharger,
   sbUpdateDepositSettings,
   sbUpdateDriver,
+  sbUpdateTermsSettings,
   sbUpdateDriverDeposit,
   sbUpdateDriverSubscriptionPayment,
   sbUpdateSubscriptionPlan,
@@ -456,4 +461,27 @@ export const api = {
             body: JSON.stringify(payload),
           }
         ),
+  getTermsSettings: () =>
+    useSb() ? sbGetTermsSettings() : request<TermsSettings>('/api/terms'),
+  updateTermsSettings: (payload: Partial<TermsSettings>) =>
+    useSb()
+      ? sbUpdateTermsSettings(payload)
+      : request<TermsSettings>('/api/terms', {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        }),
+  getDriverRequests: () =>
+    request<DriverRequestRecord[]>('/api/driver-requests'),
+  updateDriverRequest: (
+    id: string,
+    payload: { status: DriverRequestStatus; adminNote?: string }
+  ) =>
+    request<DriverRequestRecord>(`/api/driver-requests/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteDriverRequest: (id: string) =>
+    request<{ ok: boolean }>(`/api/driver-requests/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 };

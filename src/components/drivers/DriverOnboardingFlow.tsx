@@ -243,6 +243,7 @@ function createInitialDraft(): DraftState {
 }
 
 interface DriverOnboardingFlowProps {
+  existingDrivers?: Driver[];
   depositSettings: DepositSettings;
   subscriptionPlans: SubscriptionPlan[];
   onClose: () => void;
@@ -251,6 +252,7 @@ interface DriverOnboardingFlowProps {
 }
 
 export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
+  existingDrivers = [],
   depositSettings,
   subscriptionPlans,
   onClose,
@@ -436,9 +438,36 @@ export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
     }
   };
 
+  const findDuplicateByMobile = (digits: string) => {
+    const clean = digits.replace(/\D/g, '').slice(-10);
+    if (clean.length !== 10) return null;
+    return (
+      existingDrivers.find(
+        (d) => (d.mobileNumber || '').replace(/\D/g, '').slice(-10) === clean
+      ) || null
+    );
+  };
+
+  const findDuplicateByEmail = (rawEmail: string) => {
+    const clean = rawEmail.trim().toLowerCase();
+    if (!clean) return null;
+    return (
+      existingDrivers.find(
+        (d) => (d.email || '').trim().toLowerCase() === clean
+      ) || null
+    );
+  };
+
   const handleSendOtp = async () => {
     if (draft.mobileDigits.length !== 10) {
       setStepError('Enter a valid 10-digit Indian mobile number first.');
+      return;
+    }
+    const dupPhone = findDuplicateByMobile(draft.mobileDigits);
+    if (dupPhone) {
+      setStepError(
+        `Mobile number +91 ${draft.mobileDigits} is already registered to ${dupPhone.fullName} (${dupPhone.slickDriverId}).`
+      );
       return;
     }
     setOtpSending(true);
@@ -512,6 +541,13 @@ export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
     const cleanEmail = (draft.email || '').trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       setStepError('Enter a valid driver email address first.');
+      return;
+    }
+    const dupEmail = findDuplicateByEmail(cleanEmail);
+    if (dupEmail) {
+      setStepError(
+        `Email ${cleanEmail} is already registered to ${dupEmail.fullName} (${dupEmail.slickDriverId}).`
+      );
       return;
     }
     setEmailOtpSending(true);
@@ -636,12 +672,26 @@ export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
         setStepError('Valid 10-digit Mobile Number (+91) is required.');
         return false;
       }
+      const dupPhone = findDuplicateByMobile(draft.mobileDigits);
+      if (dupPhone) {
+        setStepError(
+          `Mobile number +91 ${draft.mobileDigits} is already registered to ${dupPhone.fullName} (${dupPhone.slickDriverId}).`
+        );
+        return false;
+      }
       if (!draft.otpVerified) {
         setStepError('Please complete OTP Verification for the mobile number.');
         return false;
       }
       if (!(draft.email || '').trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test((draft.email || '').trim())) {
         setStepError('Valid Email Address is required.');
+        return false;
+      }
+      const dupEmail = findDuplicateByEmail(draft.email || '');
+      if (dupEmail) {
+        setStepError(
+          `Email ${(draft.email || '').trim().toLowerCase()} is already registered to ${dupEmail.fullName} (${dupEmail.slickDriverId}).`
+        );
         return false;
       }
       if (!draft.emailVerified) {
@@ -827,7 +877,7 @@ export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
       { label: 'Vehicle Assignment Pending', done: false },
     ];
     return (
-      <div className="max-w-xl mx-auto py-8 px-4">
+      <div className="w-full max-w-4xl mx-auto py-4">
         <div className="rounded-3xl border border-[#BEF264] bg-white shadow-2xs p-6 sm:p-8 text-center shadow-2xl">
           <div className="w-16 h-16 rounded-2xl bg-[#C8F23A] text-slate-950 flex items-center justify-center mx-auto mb-5">
             <CheckCircle2 className="w-9 h-9" />
@@ -1104,9 +1154,9 @@ export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
   );
 
   return (
-    <div className="max-w-2xl mx-auto space-y-5">
+    <div className="w-full space-y-4">
       {/* Top Bar */}
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <button
             type="button"
@@ -1119,43 +1169,39 @@ export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
             <span className="text-[11px] font-bold uppercase tracking-wider text-[#3F6212]">
               Slick Electric Driver Onboarding
             </span>
-            <h2 className="text-lg sm:text-xl font-bold text-slate-950">
+            <h2 className="text-xl font-bold text-slate-950">
               New Driver Registration
             </h2>
           </div>
         </div>
-        <span className="text-xs font-semibold text-slate-500 bg-white border border-slate-200 px-3 py-1.5 rounded-full">
-          Step {draft.step} of 7
-        </span>
-      </div>
-
-      {/* Resume Draft Notice */}
-      {hasSavedDraftPrompt && (
-        <div className="rounded-2xl border border-[#BEF264] bg-[#F7FEE7] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs text-slate-700">
-            <Clock className="w-4 h-4 text-[#3F6212] shrink-0" />
-            <span>
-              Resumed your saved registration draft (auto-save enabled).
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              const fresh = createInitialDraft();
-              localStorage.removeItem(DRAFT_STORAGE_KEY);
-              setDraft(fresh);
-              setHasSavedDraftPrompt(false);
-            }}
-            className="text-xs font-bold text-[#3F6212] hover:underline self-start sm:self-auto"
-          >
-            Start Fresh
-          </button>
+        <div className="flex items-center gap-2.5 self-start sm:self-auto">
+          {hasSavedDraftPrompt && (
+            <div className="inline-flex items-center gap-2.5 rounded-full border border-[#BEF264] bg-[#F7FEE7] px-3.5 py-1.5 text-xs text-slate-700">
+              <Clock className="w-3.5 h-3.5 text-[#3F6212] shrink-0" />
+              <span>Draft resumed</span>
+              <button
+                type="button"
+                onClick={() => {
+                  const fresh = createInitialDraft();
+                  localStorage.removeItem(DRAFT_STORAGE_KEY);
+                  setDraft(fresh);
+                  setHasSavedDraftPrompt(false);
+                }}
+                className="font-bold text-[#3F6212] hover:underline"
+              >
+                Start Fresh
+              </button>
+            </div>
+          )}
+          <span className="text-xs font-semibold text-slate-600 bg-white border border-slate-200 px-3.5 py-1.5 rounded-full whitespace-nowrap">
+            Step {draft.step} of 7
+          </span>
         </div>
-      )}
+      </div>
 
       {/* Step Progress Indicator */}
       <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-3.5">
-        <div className="grid grid-cols-7 gap-1.5">
+        <div className="grid grid-cols-7 gap-2">
           {STEPS.map((st) => {
             const active = draft.step === st.id;
             const completed = draft.step > st.id;
@@ -1173,12 +1219,12 @@ export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
                     completed
                       ? 'bg-[#C8F23A]'
                       : active
-                      ? 'bg-[#C8F23A]/80'
+                      ? 'bg-[#C8F23A]'
                       : 'bg-slate-200'
                   }`}
                 />
                 <span
-                  className={`text-[10px] font-semibold truncate max-w-full ${
+                  className={`text-[11px] font-semibold truncate max-w-full ${
                     active ? 'text-[#3F6212]' : completed ? 'text-slate-950' : 'text-slate-400'
                   }`}
                 >
@@ -1200,408 +1246,420 @@ export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
           STEP 1: PERSONAL INFORMATION
       ==================================================================== */}
       {draft.step === 1 && (
-        <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-4">
-          <h3 className="text-base font-bold text-slate-950">Step 1 – Personal Information</h3>
-
-          {/* Mobile + 2Factor OTP Verification (First action for Driver Registration) */}
-          <div className="rounded-2xl border border-[#BEF264] bg-[#F7FEE7] p-4 space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div>
-                <p className="text-xs font-bold uppercase tracking-wider text-[#3F6212]">
-                  Driver Mobile Verification (First Step)
-                </p>
-                <p className="text-xs text-slate-600 mt-0.5">
-                  Enter the driver&apos;s +91 mobile number to send an SMS OTP. Ask the driver to share the OTP to verify.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShow2FactorConfig((v) => !v)}
-                className="self-start sm:self-auto px-2.5 py-1 rounded-full text-[11px] font-bold border border-[#84CC16] bg-white text-[#3F6212] hover:bg-[#ECFCCB]"
-              >
-                {otpProvider === '2factor' ? '2Factor SMS Active ✓' : 'Configure 2Factor API Key'}
-              </button>
-            </div>
-
-            {show2FactorConfig && (
-              <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">
-                <p className="text-xs font-semibold text-slate-900">
-                  2Factor.in SMS OTP Configuration
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <Input
-                    type="password"
-                    value={twoFactorKeyInput}
-                    onChange={(e) => setTwoFactorKeyInput(e.target.value)}
-                    placeholder="Paste your 2Factor.in API Key"
-                  />
-                  <Input
-                    value={twoFactorTemplateInput}
-                    onChange={(e) => setTwoFactorTemplateInput(e.target.value)}
-                    placeholder="Optional DLT Template Name"
-                  />
-                </div>
-                <div className="flex items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShow2FactorConfig(false)}
-                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-100"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingOtpConfig}
-                    onClick={handleSaveTwoFactorKey}
-                    className="px-3.5 py-1.5 rounded-lg bg-[#C8F23A] text-slate-950 text-xs font-bold disabled:opacity-50"
-                  >
-                    {savingOtpConfig ? 'Saving...' : 'Save 2Factor Key'}
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <div className="flex gap-2">
-              <div className="px-3.5 py-2.5 rounded-xl bg-white border border-slate-200 text-sm font-semibold text-[#3F6212] shrink-0">
-                +91
-              </div>
-              <Input
-                value={draft.mobileDigits}
-                onChange={(e) => {
-                  updateDraft({
-                    mobileDigits: e.target.value.replace(/\D/g, '').slice(0, 10),
-                    otpVerified: false,
-                  });
-                  setOtpSent(false);
-                }}
-                placeholder="10-digit driver mobile number"
-                inputMode="numeric"
-              />
-              <button
-                type="button"
-                disabled={otpSending || draft.otpVerified || otpResendSec > 0}
-                onClick={handleSendOtp}
-                className="shrink-0 px-4 py-2.5 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold disabled:opacity-45"
-              >
-                {draft.otpVerified
-                  ? 'Verified ✓'
-                  : otpSending
-                  ? 'Sending...'
-                  : otpResendSec > 0
-                  ? `Resend (${otpResendSec}s)`
-                  : otpSent
-                  ? 'Resend OTP'
-                  : 'Send OTP'}
-              </button>
-            </div>
-
-            {!draft.otpVerified && (
-              <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-0.5">
-                <Input
-                  value={otpInput}
-                  onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  placeholder="Enter OTP shared by driver (4-6 digits)"
-                  inputMode="numeric"
-                  className="sm:max-w-[260px]"
-                />
-                <button
-                  type="button"
-                  disabled={otpVerifying}
-                  onClick={handleVerifyOtp}
-                  className="px-4 py-2.5 rounded-xl bg-slate-950 text-white text-xs font-bold hover:bg-slate-800 disabled:opacity-50"
-                >
-                  {otpVerifying ? 'Verifying...' : 'Verify OTP'}
-                </button>
-                {otpSentHint && (
-                  <span className="text-xs text-[#3F6212] font-medium">{otpSentHint}</span>
-                )}
-              </div>
-            )}
+        <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-5">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-base font-bold text-slate-950">Step 1 – Personal Information</h3>
+            <span className="text-[11px] font-medium text-slate-500">
+              Verify mobile &amp; email first, then fill personal details
+            </span>
           </div>
 
-          {/* Email Verification (Sent from verification@slickelectric.in / custom domain) */}
-          <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-4 space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div>
-                <p className="text-xs font-bold uppercase tracking-wider text-slate-900">
-                  Driver Email Verification
-                </p>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Sends a 6-digit OTP from <span className="font-mono text-slate-700">{emailFromAddress}</span>.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowEmailConfig((v) => !v)}
-                className="self-start sm:self-auto px-2.5 py-1 rounded-full text-[11px] font-bold border border-slate-300 bg-white text-slate-800 hover:border-slate-900"
-              >
-                {emailProvider !== 'unconfigured'
-                  ? `Email Sender Active (${emailProvider.toUpperCase()}) ✓`
-                  : 'Configure Email Sender'}
-              </button>
-            </div>
-
-            {showEmailConfig && (
-              <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-semibold text-slate-900">
-                    Custom Domain Email Configuration (slickelectric.in)
-                  </p>
-                  <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-[11px] font-bold">
-                    <button
-                      type="button"
-                      onClick={() => setEmailConfigMode('smtp')}
-                      className={`px-2.5 py-1 rounded-md ${
-                        emailConfigMode === 'smtp' ? 'bg-white text-slate-950 shadow-2xs' : 'text-slate-500'
-                      }`}
-                    >
-                      SMTP
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEmailConfigMode('resend')}
-                      className={`px-2.5 py-1 rounded-md ${
-                        emailConfigMode === 'resend' ? 'bg-white text-slate-950 shadow-2xs' : 'text-slate-500'
-                      }`}
-                    >
-                      Resend API
-                    </button>
-                  </div>
-                </div>
-
+          {/* Mobile & Email Verification Side-by-Side on Desktop */}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+            {/* Mobile + 2Factor OTP Verification */}
+            <div className="rounded-2xl border border-[#BEF264] bg-[#F7FEE7] p-4 space-y-3">
+              <div className="flex items-start justify-between gap-2">
                 <div>
-                  <FieldLabel label="From Address" />
-                  <Input
-                    value={emailFromAddress}
-                    onChange={(e) => setEmailFromAddress(e.target.value)}
-                    placeholder="Slick Electric <verification@slickelectric.in>"
-                  />
+                  <p className="text-xs font-bold uppercase tracking-wider text-[#3F6212]">
+                    Mobile Verification (+91)
+                  </p>
+                  <p className="text-[11px] text-slate-600 mt-0.5">
+                    Send SMS OTP and enter code shared by driver.
+                  </p>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setShow2FactorConfig((v) => !v)}
+                  className="shrink-0 whitespace-nowrap px-2.5 py-1 rounded-full text-[11px] font-bold border border-[#84CC16] bg-white text-[#3F6212] hover:bg-[#ECFCCB]"
+                >
+                  {otpProvider === '2factor' ? '2Factor Active ✓' : 'Configure 2Factor'}
+                </button>
+              </div>
 
-                {emailConfigMode === 'smtp' ? (
+              {show2FactorConfig && (
+                <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">
+                  <p className="text-xs font-semibold text-slate-900">
+                    2Factor.in SMS OTP Configuration
+                  </p>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <Input
-                      value={smtpHostInput}
-                      onChange={(e) => setSmtpHostInput(e.target.value)}
-                      placeholder="SMTP Host (e.g. smtp.zoho.in / smtp.gmail.com)"
-                    />
-                    <Input
-                      value={smtpPortInput}
-                      onChange={(e) => setSmtpPortInput(e.target.value)}
-                      placeholder="Port (465 or 587)"
-                    />
-                    <Input
-                      value={smtpUserInput}
-                      onChange={(e) => setSmtpUserInput(e.target.value)}
-                      placeholder="SMTP Username (verification@slickelectric.in)"
-                    />
-                    <Input
                       type="password"
-                      value={smtpPassInput}
-                      onChange={(e) => setSmtpPassInput(e.target.value)}
-                      placeholder="SMTP App Password"
+                      value={twoFactorKeyInput}
+                      onChange={(e) => setTwoFactorKeyInput(e.target.value)}
+                      placeholder="Paste your 2Factor.in API Key"
+                    />
+                    <Input
+                      value={twoFactorTemplateInput}
+                      onChange={(e) => setTwoFactorTemplateInput(e.target.value)}
+                      placeholder="Optional DLT Template Name"
                     />
                   </div>
-                ) : (
-                  <Input
-                    type="password"
-                    value={resendKeyInput}
-                    onChange={(e) => setResendKeyInput(e.target.value)}
-                    placeholder="Paste Resend API Key (re_...)"
-                  />
-                )}
-
-                <div className="flex items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowEmailConfig(false)}
-                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-100"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingEmailConfig}
-                    onClick={handleSaveEmailConfig}
-                    className="px-3.5 py-1.5 rounded-lg bg-[#C8F23A] text-slate-950 text-xs font-bold disabled:opacity-50"
-                  >
-                    {savingEmailConfig ? 'Saving...' : 'Save Email Config'}
-                  </button>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShow2FactorConfig(false)}
+                      className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-100"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingOtpConfig}
+                      onClick={handleSaveTwoFactorKey}
+                      className="px-3.5 py-1.5 rounded-lg bg-[#C8F23A] text-slate-950 text-xs font-bold disabled:opacity-50"
+                    >
+                      {savingOtpConfig ? 'Saving...' : 'Save 2Factor Key'}
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            <div className="flex gap-2">
-              <Input
-                type="email"
-                value={draft.email || ''}
-                onChange={(e) => {
-                  updateDraft({ email: e.target.value, emailVerified: false });
-                  setEmailOtpSent(false);
-                }}
-                placeholder="driver@email.com"
-              />
-              <button
-                type="button"
-                disabled={emailOtpSending || draft.emailVerified || emailResendSec > 0}
-                onClick={handleSendEmailOtp}
-                className="shrink-0 px-4 py-2.5 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold disabled:opacity-45"
-              >
-                {draft.emailVerified
-                  ? 'Verified ✓'
-                  : emailOtpSending
-                  ? 'Sending...'
-                  : emailResendSec > 0
-                  ? `Resend (${emailResendSec}s)`
-                  : emailOtpSent
-                  ? 'Resend OTP'
-                  : 'Send Email OTP'}
-              </button>
-            </div>
-
-            {!draft.emailVerified && (
-              <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-0.5">
+              <div className="flex gap-2">
+                <div className="px-3 py-2.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-[#3F6212] shrink-0 flex items-center">
+                  +91
+                </div>
                 <Input
-                  value={emailOtpInput}
-                  onChange={(e) => setEmailOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  placeholder="Enter 6-digit Email OTP"
+                  value={draft.mobileDigits}
+                  onChange={(e) => {
+                    updateDraft({
+                      mobileDigits: e.target.value.replace(/\D/g, '').slice(0, 10),
+                      otpVerified: false,
+                    });
+                    setOtpSent(false);
+                  }}
+                  placeholder="10-digit mobile number"
                   inputMode="numeric"
-                  className="sm:max-w-[260px]"
                 />
                 <button
                   type="button"
-                  disabled={emailOtpVerifying}
-                  onClick={handleVerifyEmailOtp}
-                  className="px-4 py-2.5 rounded-xl bg-slate-950 text-white text-xs font-bold hover:bg-slate-800 disabled:opacity-50"
+                  disabled={otpSending || draft.otpVerified || otpResendSec > 0}
+                  onClick={handleSendOtp}
+                  className="shrink-0 whitespace-nowrap px-4 py-2.5 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold disabled:opacity-45"
                 >
-                  {emailOtpVerifying ? 'Verifying...' : 'Verify Email OTP'}
+                  {draft.otpVerified
+                    ? 'Verified ✓'
+                    : otpSending
+                    ? 'Sending...'
+                    : otpResendSec > 0
+                    ? `Resend (${otpResendSec}s)`
+                    : otpSent
+                    ? 'Resend OTP'
+                    : 'Send OTP'}
                 </button>
-                {emailOtpHint && (
-                  <span className="text-xs text-[#3F6212] font-medium">{emailOtpHint}</span>
-                )}
               </div>
-            )}
-          </div>
 
-          {/* Profile Photo */}
-          <div className="flex items-center gap-4 p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-            <div className="w-16 h-16 rounded-2xl bg-slate-100 border border-slate-200 overflow-hidden flex items-center justify-center shrink-0">
-              {draft.profilePhotoUrl ? (
-                <img
-                  src={draft.profilePhotoUrl}
-                  alt="Profile"
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <UploadCloud className="w-6 h-6 text-slate-400" />
+              {!draft.otpVerified && (
+                <div className="space-y-1.5">
+                  <div className="flex gap-2">
+                    <Input
+                      value={otpInput}
+                      onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="Enter SMS OTP (4-6 digits)"
+                      inputMode="numeric"
+                    />
+                    <button
+                      type="button"
+                      disabled={otpVerifying}
+                      onClick={handleVerifyOtp}
+                      className="shrink-0 whitespace-nowrap px-4 py-2.5 rounded-xl bg-slate-950 text-white text-xs font-bold hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      {otpVerifying ? 'Verifying...' : 'Verify OTP'}
+                    </button>
+                  </div>
+                  {otpSentHint && (
+                    <p className="text-[11px] text-[#3F6212] font-medium">{otpSentHint}</p>
+                  )}
+                </div>
               )}
             </div>
-            <div className="flex-1">
-              <p className="text-xs font-semibold text-slate-950">Profile Photo</p>
-              <p className="text-[11px] text-slate-500">Clear face photograph (JPG/PNG/WEBP)</p>
-              <label className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#ECFCCB] text-[#3F6212] text-xs font-bold cursor-pointer hover:bg-[#D9F99D]">
-                {uploadingKey === 'profile_photo' ? 'Uploading...' : 'Upload Photo'}
-                <input
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
+
+            {/* Email Verification */}
+            <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-4 space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-wider text-slate-900">
+                    Email Verification
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-0.5 truncate max-w-[280px]">
+                    OTP sent from <span className="font-mono text-slate-700">{emailFromAddress}</span>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowEmailConfig((v) => !v)}
+                  className="shrink-0 whitespace-nowrap px-2.5 py-1 rounded-full text-[11px] font-bold border border-slate-300 bg-white text-slate-800 hover:border-slate-900"
+                >
+                  {emailProvider !== 'unconfigured'
+                    ? `${emailProvider.toUpperCase()} Active ✓`
+                    : 'Configure Email'}
+                </button>
+              </div>
+
+              {showEmailConfig && (
+                <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-slate-900">
+                      Custom Domain Email Configuration
+                    </p>
+                    <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-[11px] font-bold">
+                      <button
+                        type="button"
+                        onClick={() => setEmailConfigMode('smtp')}
+                        className={`px-2.5 py-1 rounded-md ${
+                          emailConfigMode === 'smtp' ? 'bg-white text-slate-950 shadow-2xs' : 'text-slate-500'
+                        }`}
+                      >
+                        SMTP
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEmailConfigMode('resend')}
+                        className={`px-2.5 py-1 rounded-md ${
+                          emailConfigMode === 'resend' ? 'bg-white text-slate-950 shadow-2xs' : 'text-slate-500'
+                        }`}
+                      >
+                        Resend API
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <FieldLabel label="From Address" />
+                    <Input
+                      value={emailFromAddress}
+                      onChange={(e) => setEmailFromAddress(e.target.value)}
+                      placeholder="Slick Electric <verification@slickelectric.in>"
+                    />
+                  </div>
+
+                  {emailConfigMode === 'smtp' ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <Input
+                        value={smtpHostInput}
+                        onChange={(e) => setSmtpHostInput(e.target.value)}
+                        placeholder="SMTP Host"
+                      />
+                      <Input
+                        value={smtpPortInput}
+                        onChange={(e) => setSmtpPortInput(e.target.value)}
+                        placeholder="Port (465 or 587)"
+                      />
+                      <Input
+                        value={smtpUserInput}
+                        onChange={(e) => setSmtpUserInput(e.target.value)}
+                        placeholder="SMTP Username"
+                      />
+                      <Input
+                        type="password"
+                        value={smtpPassInput}
+                        onChange={(e) => setSmtpPassInput(e.target.value)}
+                        placeholder="SMTP App Password"
+                      />
+                    </div>
+                  ) : (
+                    <Input
+                      type="password"
+                      value={resendKeyInput}
+                      onChange={(e) => setResendKeyInput(e.target.value)}
+                      placeholder="Paste Resend API Key (re_...)"
+                    />
+                  )}
+
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowEmailConfig(false)}
+                      className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-100"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingEmailConfig}
+                      onClick={handleSaveEmailConfig}
+                      className="px-3.5 py-1.5 rounded-lg bg-[#C8F23A] text-slate-950 text-xs font-bold disabled:opacity-50"
+                    >
+                      {savingEmailConfig ? 'Saving...' : 'Save Email Config'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex gap-2">
+                <Input
+                  type="email"
+                  value={draft.email || ''}
                   onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) void handleProfilePhotoUpload(f);
+                    updateDraft({ email: e.target.value, emailVerified: false });
+                    setEmailOtpSent(false);
                   }}
+                  placeholder="driver@email.com"
                 />
-              </label>
+                <button
+                  type="button"
+                  disabled={emailOtpSending || draft.emailVerified || emailResendSec > 0}
+                  onClick={handleSendEmailOtp}
+                  className="shrink-0 whitespace-nowrap px-4 py-2.5 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold disabled:opacity-45"
+                >
+                  {draft.emailVerified
+                    ? 'Verified ✓'
+                    : emailOtpSending
+                    ? 'Sending...'
+                    : emailResendSec > 0
+                    ? `Resend (${emailResendSec}s)`
+                    : emailOtpSent
+                    ? 'Resend OTP'
+                    : 'Send Email OTP'}
+                </button>
+              </div>
+
+              {!draft.emailVerified && (
+                <div className="space-y-1.5">
+                  <div className="flex gap-2">
+                    <Input
+                      value={emailOtpInput}
+                      onChange={(e) => setEmailOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="Enter 6-digit Email OTP"
+                      inputMode="numeric"
+                    />
+                    <button
+                      type="button"
+                      disabled={emailOtpVerifying}
+                      onClick={handleVerifyEmailOtp}
+                      className="shrink-0 whitespace-nowrap px-4 py-2.5 rounded-xl bg-slate-950 text-white text-xs font-bold hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      {emailOtpVerifying ? 'Verifying...' : 'Verify Email OTP'}
+                    </button>
+                  </div>
+                  {emailOtpHint && (
+                    <p className="text-[11px] text-[#3F6212] font-medium">{emailOtpHint}</p>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="sm:col-span-2">
-              <FieldLabel label="Full Name" required />
-              <Input
-                value={draft.fullName}
-                onChange={(e) => updateDraft({ fullName: e.target.value })}
-                placeholder="As per Aadhaar / Driving Licence"
-              />
+          {/* Profile Photo + Personal & Address Grid */}
+          <div className="grid grid-cols-1 lg:grid-cols-4 gap-4 items-start pt-1">
+            {/* Compact Profile Photo Card */}
+            <div className="lg:col-span-1 rounded-2xl bg-slate-50 border border-slate-200 p-4 flex lg:flex-col items-center gap-4 text-left lg:text-center">
+              <div className="w-20 h-20 rounded-2xl bg-white border border-slate-200 overflow-hidden flex items-center justify-center shrink-0">
+                {draft.profilePhotoUrl ? (
+                  <img
+                    src={draft.profilePhotoUrl}
+                    alt="Profile"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <UploadCloud className="w-7 h-7 text-slate-400" />
+                )}
+              </div>
+              <div className="flex-1 lg:flex-none">
+                <p className="text-xs font-bold text-slate-950">Profile Photo</p>
+                <p className="text-[11px] text-slate-500 mt-0.5">Clear face photo (JPG/PNG)</p>
+                <label className="mt-2.5 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#ECFCCB] text-[#3F6212] text-xs font-bold cursor-pointer hover:bg-[#D9F99D]">
+                  {uploadingKey === 'profile_photo' ? 'Uploading...' : 'Upload Photo'}
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleProfilePhotoUpload(f);
+                    }}
+                  />
+                </label>
+              </div>
             </div>
 
-            <div>
-              <FieldLabel label="Alternate Mobile Number" />
-              <Input
-                value={draft.alternateMobile}
-                onChange={(e) => updateDraft({ alternateMobile: e.target.value })}
-                placeholder="+91 98XXXXXXXX"
-              />
-            </div>
-            <div>
-              <FieldLabel label="Date of Birth" />
-              <Input
-                type="date"
-                value={draft.dateOfBirth}
-                onChange={(e) => updateDraft({ dateOfBirth: e.target.value })}
-              />
-            </div>
-            <div>
-              <FieldLabel label="Gender" />
-              <Select
-                value={draft.gender || ''}
-                onChange={(e) => updateDraft({ gender: e.target.value as Driver['gender'] })}
-              >
-                <option value="">Select gender...</option>
-                <option value="Male">Male</option>
-                <option value="Female">Female</option>
-                <option value="Other">Other</option>
-                <option value="Prefer not to say">Prefer not to say</option>
-              </Select>
-            </div>
-            <div>
-              <FieldLabel label="PIN Code" hint="Auto-fills State & City" />
-              <Input
-                value={draft.pinCode}
-                onChange={(e) => void handleHomePinChange(e.target.value)}
-                placeholder="6-digit PIN (e.g. 560034)"
-                inputMode="numeric"
-              />
-            </div>
-            <div>
-              <FieldLabel label="State" />
-              <Input
-                value={draft.state}
-                onChange={(e) => updateDraft({ state: e.target.value })}
-                placeholder="Auto-filled from PIN"
-              />
-            </div>
-            <div>
-              <FieldLabel label="City" />
-              <Input
-                value={draft.city}
-                onChange={(e) => updateDraft({ city: e.target.value })}
-                placeholder="Auto-filled from PIN"
-              />
-            </div>
-            <div className="sm:col-span-2">
-              <FieldLabel label="Residential Address" />
-              <Textarea
-                rows={2}
-                value={draft.residentialAddress}
-                onChange={(e) => updateDraft({ residentialAddress: e.target.value })}
-                placeholder="House no., street, landmark..."
-              />
-            </div>
-            <div>
-              <FieldLabel label="Emergency Contact Name" />
-              <Input
-                value={draft.emergencyContactName}
-                onChange={(e) => updateDraft({ emergencyContactName: e.target.value })}
-                placeholder="Parent / Spouse / Friend"
-              />
-            </div>
-            <div>
-              <FieldLabel label="Emergency Contact Number" />
-              <Input
-                value={draft.emergencyContactNumber}
-                onChange={(e) => updateDraft({ emergencyContactNumber: e.target.value })}
-                placeholder="+91 98XXXXXXXX"
-              />
+            {/* Personal Details 3-Column Grid */}
+            <div className="lg:col-span-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              <div className="sm:col-span-2 lg:col-span-2">
+                <FieldLabel label="Full Name" required />
+                <Input
+                  value={draft.fullName}
+                  onChange={(e) => updateDraft({ fullName: e.target.value })}
+                  placeholder="As per Aadhaar / Driving Licence"
+                />
+              </div>
+              <div>
+                <FieldLabel label="Alternate Mobile" />
+                <Input
+                  value={draft.alternateMobile}
+                  onChange={(e) => updateDraft({ alternateMobile: e.target.value })}
+                  placeholder="+91 98XXXXXXXX"
+                />
+              </div>
+              <div>
+                <FieldLabel label="Date of Birth" />
+                <Input
+                  type="date"
+                  value={draft.dateOfBirth}
+                  onChange={(e) => updateDraft({ dateOfBirth: e.target.value })}
+                />
+              </div>
+              <div>
+                <FieldLabel label="Gender" />
+                <Select
+                  value={draft.gender || ''}
+                  onChange={(e) => updateDraft({ gender: e.target.value as Driver['gender'] })}
+                >
+                  <option value="">Select gender...</option>
+                  <option value="Male">Male</option>
+                  <option value="Female">Female</option>
+                  <option value="Other">Other</option>
+                  <option value="Prefer not to say">Prefer not to say</option>
+                </Select>
+              </div>
+              <div>
+                <FieldLabel label="PIN Code" hint="Auto-fills" />
+                <Input
+                  value={draft.pinCode}
+                  onChange={(e) => void handleHomePinChange(e.target.value)}
+                  placeholder="6-digit PIN"
+                  inputMode="numeric"
+                />
+              </div>
+              <div>
+                <FieldLabel label="State" />
+                <Input
+                  value={draft.state}
+                  onChange={(e) => updateDraft({ state: e.target.value })}
+                  placeholder="Auto-filled from PIN"
+                />
+              </div>
+              <div>
+                <FieldLabel label="City" />
+                <Input
+                  value={draft.city}
+                  onChange={(e) => updateDraft({ city: e.target.value })}
+                  placeholder="Auto-filled from PIN"
+                />
+              </div>
+              <div>
+                <FieldLabel label="Emergency Contact Name" />
+                <Input
+                  value={draft.emergencyContactName}
+                  onChange={(e) => updateDraft({ emergencyContactName: e.target.value })}
+                  placeholder="Parent / Spouse / Friend"
+                />
+              </div>
+              <div className="sm:col-span-2 lg:col-span-2">
+                <FieldLabel label="Residential Address" />
+                <Input
+                  value={draft.residentialAddress}
+                  onChange={(e) => updateDraft({ residentialAddress: e.target.value })}
+                  placeholder="House no., street, landmark..."
+                />
+              </div>
+              <div>
+                <FieldLabel label="Emergency Contact Number" />
+                <Input
+                  value={draft.emergencyContactNumber}
+                  onChange={(e) => updateDraft({ emergencyContactNumber: e.target.value })}
+                  placeholder="+91 98XXXXXXXX"
+                />
+              </div>
             </div>
           </div>
         </div>

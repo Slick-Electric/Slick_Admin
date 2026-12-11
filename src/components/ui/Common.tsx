@@ -4,9 +4,21 @@ import type { AssetStatus } from '../../types';
 
 export const StatusBadge: React.FC<{ status: string }> = ({ status }) => {
   let cls = 'bg-slate-100 text-slate-700 border-slate-200';
-  if (status === 'Available' || status === 'Active' || status === 'Verified' || status === 'Paid') {
+  if (
+    status === 'Available' ||
+    status === 'Active' ||
+    status === 'Verified' ||
+    status === 'Paid' ||
+    status === 'Approved' ||
+    status === 'Completed'
+  ) {
     cls = 'bg-[#ECFCCB] text-[#3F6212] border-[#BEF264]';
-  } else if (status === 'Assigned' || status === 'Under Verification' || status === 'Registration Completed') {
+  } else if (
+    status === 'Assigned' ||
+    status === 'Under Verification' ||
+    status === 'Registration Completed' ||
+    status === 'In Progress'
+  ) {
     cls = 'bg-sky-50 text-sky-700 border-sky-200';
   } else if (
     status === 'Under Maintenance' ||

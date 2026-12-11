@@ -22,6 +22,7 @@ import {
 import { ComponentAssignmentPanel } from './AssignmentPanel';
 
 interface BatteriesTabProps {
+  navSeq?: number;
   batteries: Battery[];
   vehicles: Vehicle[];
   chargers: Charger[];
@@ -37,6 +38,7 @@ const REQUIRED_BATTERY_PHOTOS = [
 ] as const;
 
 export const BatteriesTab: React.FC<BatteriesTabProps> = ({
+  navSeq = 0,
   batteries,
   vehicles,
   chargers,
@@ -47,6 +49,13 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
     const saved = sessionStorage.getItem('slick_batteries_tab_mode');
     return saved === 'create' ? 'create' : 'list';
   });
+  const lastNavSeqRef = React.useRef(navSeq);
+  React.useEffect(() => {
+    if (navSeq !== lastNavSeqRef.current) {
+      lastNavSeqRef.current = navSeq;
+      setMode('list');
+    }
+  }, [navSeq]);
   React.useEffect(() => {
     if (mode === 'list' || mode === 'create') {
       sessionStorage.setItem('slick_batteries_tab_mode', mode);
@@ -206,17 +215,26 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
     e.preventDefault();
     setFormError(null);
 
-    if (!brand.trim() || !model.trim() || !serialNumber.trim()) {
-      setFormError('Battery Brand, Battery Model, and Battery Serial Number are required.');
+    if (!brand.trim() || !model.trim() || !serialNumber.trim() || !bmsMacAddress.trim()) {
+      setFormError(
+        'Battery Brand, Model, Serial Number, and BLE Number (JBD BMS MAC) are required.'
+      );
       return;
     }
 
     const normSerial = serialNumber.trim().toUpperCase();
     const normIdent = identificationNumber.trim().toUpperCase();
+    const normBle = bmsMacAddress.trim().toUpperCase();
     const editingId = mode === 'edit' ? selectedId : null;
 
     if (batteries.some((b) => b.id !== editingId && b.serialNumber.toUpperCase() === normSerial)) {
       setFormError(`Duplicate Battery Serial Number: ${normSerial} already exists.`);
+      return;
+    }
+    if (
+      batteries.some((b) => b.id !== editingId && (b.bmsMacAddress || '').toUpperCase() === normBle)
+    ) {
+      setFormError(`Duplicate BLE Number: ${normBle} is already assigned to another battery.`);
       return;
     }
     if (
@@ -229,13 +247,6 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
       return;
     }
 
-    for (const reqSlot of REQUIRED_BATTERY_PHOTOS) {
-      if (!stagedMedia[reqSlot.key] || stagedMedia[reqSlot.key].length === 0) {
-        setFormError(`Required photo missing: ${reqSlot.label}.`);
-        return;
-      }
-    }
-
     setSaving(true);
     try {
       const payload: Partial<Battery> = {
@@ -243,7 +254,7 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
         model: model.trim(),
         serialNumber: normSerial,
         identificationNumber: normIdent,
-        bmsMacAddress: bmsMacAddress.trim().toUpperCase(),
+        bmsMacAddress: normBle,
         voltage: voltage.trim(),
         capacityAh: capacityAh.trim(),
         chemistry: chemistry.trim(),
@@ -358,8 +369,8 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
               </dd>
             </div>
             <div>
-              <dt className="text-slate-400">JBD BMS MAC Address</dt>
-              <dd className="text-[#3F6212] font-mono mt-0.5">
+              <dt className="text-slate-400">BLE Number (BMS MAC)</dt>
+              <dd className="text-[#3F6212] font-mono font-semibold mt-0.5">
                 {selectedBattery.bmsMacAddress || '—'}
               </dd>
             </div>
@@ -452,7 +463,7 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
               {mode === 'edit' ? `Edit Battery ${selectedBattery?.slickBatteryId}` : 'Add New Battery'}
             </h2>
             <p className="text-xs text-slate-500">
-              Register battery technical details, JBD BMS MAC address, and inspection media.
+              Register battery technical details, BLE number for driver auto-connect, and inspection media.
             </p>
           </div>
         </div>
@@ -504,11 +515,16 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
               />
             </div>
             <div>
-              <FieldLabel label="JBD BMS MAC Address" hint="Syncs to mobile app" />
+              <FieldLabel
+                label="BLE Number (JBD BMS MAC)"
+                hint="Auto-connects in Driver app"
+                required
+              />
               <Input
                 value={bmsMacAddress}
                 onChange={(e) => setBmsMacAddress(e.target.value.toUpperCase())}
-                placeholder="e.g. A4:C1:38:9F:2B:10"
+                placeholder="e.g. A5:C2:3A:54:48:02"
+                required
               />
             </div>
             <div>
@@ -592,19 +608,18 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
         {/* Battery Media */}
         <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-6">
           <h3 className="text-sm font-bold text-[#3F6212] uppercase tracking-wider">
-            2. Battery Media – Photos &amp; Videos
+            2. Battery Media – Photos &amp; Videos (Optional)
           </h3>
 
           <div className="space-y-3">
             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-600">
-              Photos Section
+              Photos Section (Optional)
             </h4>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
               {REQUIRED_BATTERY_PHOTOS.map((slot) => (
                 <SlotDropzone
                   key={slot.key}
                   label={slot.label}
-                  required
                   acceptKind="image"
                   items={stagedMedia[slot.key] || []}
                   onAddFiles={(files) => addSlotFiles(slot.key, files, false)}
@@ -726,8 +741,8 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-bold text-slate-950">Batteries</h2>
-          <p className="text-sm text-slate-500">
+          <h1 className="text-2xl font-bold text-slate-950">Batteries</h1>
+          <p className="text-sm text-slate-500 mt-0.5">
             Manage all batteries registered under Slick Electric.
           </p>
         </div>
@@ -787,6 +802,7 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
                   <th className="py-3.5 px-4 font-semibold">Brand</th>
                   <th className="py-3.5 px-4 font-semibold">Model</th>
                   <th className="py-3.5 px-4 font-semibold">Serial Number</th>
+                  <th className="py-3.5 px-4 font-semibold">BLE Number</th>
                   <th className="py-3.5 px-4 font-semibold">Voltage</th>
                   <th className="py-3.5 px-4 font-semibold">Capacity</th>
                   <th className="py-3.5 px-4 font-semibold">Chemistry</th>
@@ -803,6 +819,9 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
                     <td className="py-3.5 px-4 text-slate-950 font-medium">{b.brand}</td>
                     <td className="py-3.5 px-4 text-slate-700">{b.model}</td>
                     <td className="py-3.5 px-4 font-mono text-slate-600">{b.serialNumber}</td>
+                    <td className="py-3.5 px-4 font-mono text-[#3F6212] font-semibold">
+                      {b.bmsMacAddress || '—'}
+                    </td>
                     <td className="py-3.5 px-4 text-slate-600">{b.voltage || '—'}</td>
                     <td className="py-3.5 px-4 text-slate-600">
                       {b.capacityAh ? `${b.capacityAh} Ah` : '—'}

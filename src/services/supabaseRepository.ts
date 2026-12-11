@@ -14,6 +14,7 @@ import type {
   PlanFrequency,
   SubscriptionPlan,
   SyncedDriverPayload,
+  TermsSettings,
   Vehicle,
 } from '../types';
 import { computePenaltyAmount, round2 } from '../utils/billing';
@@ -952,6 +953,36 @@ export async function sbCreateDriver(payload: Partial<Driver>): Promise<Driver> 
   const sb = assertSupabase();
   const cleanPhone = normalizePhone10(payload.mobileNumber || '');
   const formattedPhone = `+91 ${cleanPhone}`;
+  const cleanEmail = (payload.email || '').trim().toLowerCase();
+
+  if (cleanPhone.length === 10) {
+    const { data: dupPhone, error: phoneErr } = await sb
+      .from('drivers')
+      .select('id, slick_driver_id, mobile_number')
+      .ilike('mobile_number', `%${cleanPhone}`)
+      .limit(1);
+    handleSbError(phoneErr);
+    if (dupPhone && dupPhone.length > 0) {
+      throw new Error(
+        `A driver with mobile ${formattedPhone} is already registered (${dupPhone[0].slick_driver_id}).`
+      );
+    }
+  }
+
+  if (cleanEmail) {
+    const { data: dupEmail, error: emailErr } = await sb
+      .from('drivers')
+      .select('id, slick_driver_id, email')
+      .ilike('email', cleanEmail)
+      .limit(1);
+    handleSbError(emailErr);
+    if (dupEmail && dupEmail.length > 0) {
+      throw new Error(
+        `A driver with email ${cleanEmail} is already registered (${dupEmail[0].slick_driver_id}).`
+      );
+    }
+  }
+
   const slickDriverId = await generateNextCode('drivers', 'slick_driver_id', 'SLK-DRV');
   const applicationId = await generateNextCode('drivers', 'application_id', 'SLK-APP-2026');
   const now = new Date().toISOString();
@@ -1250,6 +1281,69 @@ export async function sbUpdateDepositSettings(
     upiId: data.upi_id || '',
     instructions: data.instructions || '',
     requireBeforeAssignment: Boolean(data.require_before_assignment),
+    updatedAt: data.updated_at,
+  };
+}
+
+export const DEFAULT_TERMS_CONTENT = `1. Vehicle & Battery Usage
+You are responsible for operating the assigned Slick Electric vehicle, charger, and JBD Smart BMS battery safely and in accordance with traffic regulations.
+
+2. Security Deposit & Subscription Payments
+All scheduled subscription payments must be completed on or before the cycle due date. Late fees or grace-period penalties apply as configured in your assigned plan.
+
+3. Telemetry, GPS & Maintenance
+Live GPS tracking and BMS diagnostics may be monitored for fleet safety, theft prevention, and preventive maintenance. Report any vehicle or battery fault promptly via the Profile → Request Service option.
+
+4. Account & Privacy
+Your driver profile, KYC documents, and trip telemetry are used strictly for fleet operations and regulatory compliance.`;
+
+export async function sbGetTermsSettings(): Promise<TermsSettings> {
+  const sb = assertSupabase();
+  const { data, error } = await sb
+    .from('deposit_settings')
+    .select('*')
+    .eq('id', 'terms_conditions')
+    .maybeSingle();
+  if (error || !data || !data.instructions) {
+    return {
+      id: 'terms_conditions',
+      title: 'Slick Driver Terms & Conditions',
+      content: DEFAULT_TERMS_CONTENT,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+  return {
+    id: data.id,
+    title: data.title || 'Slick Driver Terms & Conditions',
+    content: data.instructions,
+    updatedAt: data.updated_at,
+  };
+}
+
+export async function sbUpdateTermsSettings(
+  payload: Partial<TermsSettings>
+): Promise<TermsSettings> {
+  const sb = assertSupabase();
+  const { data, error } = await sb
+    .from('deposit_settings')
+    .upsert(
+      {
+        id: 'terms_conditions',
+        fixed_amount_inr: 0,
+        title: (payload.title || 'Slick Driver Terms & Conditions').trim(),
+        upi_id: null,
+        instructions: (payload.content ?? DEFAULT_TERMS_CONTENT).trim(),
+        require_before_assignment: false,
+      },
+      { onConflict: 'id' }
+    )
+    .select('*')
+    .single();
+  handleSbError(error);
+  return {
+    id: data.id,
+    title: data.title || 'Slick Driver Terms & Conditions',
+    content: data.instructions || DEFAULT_TERMS_CONTENT,
     updatedAt: data.updated_at,
   };
 }
