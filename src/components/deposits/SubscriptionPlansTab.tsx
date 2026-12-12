@@ -14,6 +14,7 @@ import type { Driver, PlanFrequency, SubscriptionPlan } from '../../types';
 import { api } from '../../services/api';
 import {
   WEEKDAY_NAMES,
+  calculateDriverSubscription,
   computePlanPriceBreakdown,
   formatReadableDate,
   getCycleScheduleLabel,
@@ -146,8 +147,37 @@ export const SubscriptionPlansTab: React.FC<SubscriptionPlansTabProps> = ({
         isActive: form.isActive,
       };
       if (form.id) {
-        await api.updateSubscriptionPlan(form.id, payload);
-        setMsg(`Updated plan "${payload.name}".`);
+        const updatedPlan = await api.updateSubscriptionPlan(form.id, payload);
+        const affectedDrivers = drivers.filter(
+          (d) =>
+            d.subscription?.planId === form.id &&
+            (d.subscription?.paymentStatus === 'Pending' ||
+              d.subscription?.paymentStatus === 'Overdue')
+        );
+        if (affectedDrivers.length > 0) {
+          await Promise.all(
+            affectedDrivers.map((d) => {
+              const prevSub = d.subscription!;
+              const recalculated = calculateDriverSubscription({
+                plan: updatedPlan,
+                startDate: prevSub.cycleStartDate,
+                startDateMode: prevSub.startDateMode || 'custom',
+                prorationMode: prevSub.prorationMode || 'prorated',
+                paymentStatus: prevSub.paymentStatus,
+              });
+              recalculated.assignedDate = prevSub.assignedDate || recalculated.cycleStartDate;
+              return api.assignDriverSubscription(d.id, {
+                subscription: recalculated,
+                mobileNumber: d.mobileNumber,
+              });
+            })
+          );
+        }
+        setMsg(
+          affectedDrivers.length > 0
+            ? `Updated plan "${payload.name}" and recalculated ${affectedDrivers.length} pending driver billing(s).`
+            : `Updated plan "${payload.name}".`
+        );
       } else {
         await api.createSubscriptionPlan(payload);
         setMsg(`Created plan "${payload.name}".`);
