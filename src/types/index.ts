@@ -342,7 +342,35 @@ export interface Driver {
   assignedBatteryId?: string;
   assignedChargerId?: string;
   subscription?: DriverSubscription | null;
+  assignedZoneId?: string;
+  assignedZone?: ZoneRecord | null;
+  assignedZoneIds?: string[];
+  assignedZones?: ZoneRecord[];
   lastAppSyncAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ZonePinArea {
+  pinCode: string;
+  city: string;
+  state: string;
+  centerLat: number;
+  centerLng: number;
+  polygons: number[][][];
+}
+
+export interface ZoneRecord {
+  id: string;
+  code: string;
+  name: string;
+  city?: string;
+  state?: string;
+  pincodes: string[];
+  areas: ZonePinArea[];
+  centerLat: number;
+  centerLng: number;
+  isActive: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -389,6 +417,9 @@ export interface SyncedDriverPayload {
     total: number;
   };
   subscription?: DriverSubscription | null;
+  assignedZone?: ZoneRecord | null;
+  assignedZoneIds?: string[];
+  assignedZones?: ZoneRecord[];
   updatedAt?: string;
 }
 
@@ -418,4 +449,32 @@ export interface DriverRequestRecord {
   reviewedAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+
+export interface ZoneOutAlertRecord {
+  id: string;
+  driverId?: string;
+  slickDriverId?: string;
+  driverName: string;
+  driverPhone: string;
+  vehicleRegNo?: string;
+  zoneNames: string[];
+  pincodes: string[];
+  lat: number;
+  lng: number;
+  message: string;
+  status: 'Active' | 'Resolved';
+  triggeredAt: string;
+  resolvedAt?: string;
+}
+
+
+export interface AppReleaseConfig {
+  versionName: string;
+  versionCode: number;
+  apkUrl: string;
+  releaseNotes?: string;
+  mandatory?: boolean;
+  publishedAt?: string;
 }

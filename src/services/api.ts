@@ -1,4 +1,5 @@
 import type {
+  AppReleaseConfig,
   Battery,
   Charger,
   ComponentAssignment,
@@ -12,6 +13,9 @@ import type {
   SyncedDriverPayload,
   TermsSettings,
   Vehicle,
+  ZoneOutAlertRecord,
+  ZonePinArea,
+  ZoneRecord,
 } from '../types';
 import { isSupabaseConfigured } from '../lib/supabase';
 import {
@@ -403,6 +407,11 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+  reconcileRazorpayDeposits: () =>
+    request<{ ok: boolean; syncedCount: number; updatedDriverIds: string[] }>(
+      '/api/payments/razorpay/reconcile-deposits',
+      { method: 'POST' }
+    ),
 
   // Billing Management: Subscription Plans & Driver Subscriptions
   getSubscriptionPlans: () =>
@@ -484,4 +493,84 @@ export const api = {
     request<{ ok: boolean }>(`/api/driver-requests/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  lookupZonePinArea: (pin: string) =>
+    request<ZonePinArea>(`/api/zones/lookup-pin/${encodeURIComponent(pin)}`),
+  getZonesStore: () =>
+    request<{ zones: ZoneRecord[]; assignments: Record<string, string | string[]> }>('/api/zones'),
+  createZone: (payload: {
+    name: string;
+    city?: string;
+    state?: string;
+    areas: ZonePinArea[];
+    isActive?: boolean;
+  }) =>
+    request<ZoneRecord>('/api/zones', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateZone: (
+    id: string,
+    payload: Partial<{
+      name: string;
+      city: string;
+      state: string;
+      areas: ZonePinArea[];
+      isActive: boolean;
+    }>
+  ) =>
+    request<ZoneRecord>(`/api/zones/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteZone: (id: string) =>
+    request<{ ok: boolean }>(`/api/zones/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  assignDriverZone: (
+    driverId: string,
+    payload: { zoneId?: string | null; zoneIds?: string[]; mobileNumber?: string }
+  ) =>
+    request<{
+      ok: boolean;
+      assignedZoneId?: string;
+      assignedZone?: ZoneRecord | null;
+      assignedZoneIds?: string[];
+      assignedZones?: ZoneRecord[];
+    }>(
+      `/api/drivers/${encodeURIComponent(driverId)}/zone`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  getZoneAlerts: () => request<ZoneOutAlertRecord[]>('/api/zone-alerts'),
+  resolveZoneAlert: (id: string) =>
+    request<ZoneOutAlertRecord>(`/api/zone-alerts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: 'Resolved' }),
+    }),
+  getAppRelease: () => request<AppReleaseConfig>('/api/app-release'),
+  publishAppRelease: (payload: AppReleaseConfig) =>
+    request<AppReleaseConfig>('/api/app-release', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  uploadAppReleaseApk: async (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch(`${API_BASE}/api/app-release/upload-apk`, {
+      method: 'POST',
+      body: fd,
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      throw new Error(txt || 'APK upload failed');
+    }
+    return res.json() as Promise<{
+      ok: boolean;
+      fileName: string;
+      downloadUrl: string;
+      sizeBytes: number;
+    }>;
+  },
 };

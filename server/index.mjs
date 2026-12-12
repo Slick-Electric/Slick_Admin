@@ -203,7 +203,9 @@ async function markDriverDepositPaidEverywhere({
         },
         body: JSON.stringify({
           deposit_status: 'Paid',
-          deposit_amount_inr: amountInr,
+          ...(amountInr !== undefined && amountInr !== null && Number.isFinite(Number(amountInr))
+            ? { deposit_amount_inr: Number(amountInr) }
+            : {}),
           deposit_payment_method: 'Razorpay',
           deposit_transaction_ref: paymentId || paymentLinkId || '',
           deposit_paid_at: ts,
@@ -214,6 +216,155 @@ async function markDriverDepositPaidEverywhere({
       // Ignore network hiccup; local sync handles fallback
     }
   }
+}
+
+let reconcileDepositInFlight = null;
+
+async function reconcilePendingRazorpayDeposits() {
+  if (reconcileDepositInFlight) return reconcileDepositInFlight;
+
+  reconcileDepositInFlight = (async () => {
+    const { keyId, keySecret } = getRazorpayConfig();
+    if (!keyId || !keySecret) {
+      return { ok: false, syncedCount: 0, updatedDriverIds: [] };
+    }
+
+    const db = readDb();
+    const pendingDriversMap = new Map();
+
+    for (const d of db.drivers || []) {
+      const st = String(d.depositStatus || 'Pending');
+      if (st !== 'Paid' && st !== 'Skipped') {
+        pendingDriversMap.set(d.id, {
+          id: d.id,
+          fullName: d.fullName || '',
+          mobileNumber: d.mobileNumber || '',
+          email: (d.email || '').trim().toLowerCase(),
+          amountInr: Number(d.depositAmountInr || 0) || undefined,
+        });
+      }
+    }
+
+    const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+    const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+    if (sbUrl && sbKey) {
+      try {
+        const sbRes = await fetch(
+          `${sbUrl}/rest/v1/drivers?deposit_status=neq.Paid&deposit_status=neq.Skipped&select=id,full_name,mobile_number,email,deposit_status,deposit_amount_inr`,
+          { headers: { apikey: sbKey, Authorization: `Bearer ${sbKey}` } }
+        );
+        if (sbRes.ok) {
+          const rows = await sbRes.json();
+          if (Array.isArray(rows)) {
+            for (const r of rows) {
+              const id = String(r.id || '').trim();
+              if (!id) continue;
+              pendingDriversMap.set(id, {
+                id,
+                fullName: String(r.full_name || ''),
+                mobileNumber: String(r.mobile_number || ''),
+                email: String(r.email || '').trim().toLowerCase(),
+                amountInr: r.deposit_amount_inr ? Number(r.deposit_amount_inr) : undefined,
+              });
+            }
+          }
+        }
+      } catch {
+        // Ignore Supabase fetch error
+      }
+    }
+
+    const pendingDrivers = Array.from(pendingDriversMap.values());
+    if (pendingDrivers.length === 0) {
+      return { ok: true, syncedCount: 0, updatedDriverIds: [] };
+    }
+
+    const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`;
+    const linksRes = await fetch('https://api.razorpay.com/v1/payment_links?count=100', {
+      headers: { Authorization: authHeader },
+    });
+    if (!linksRes.ok) {
+      return { ok: false, syncedCount: 0, updatedDriverIds: [] };
+    }
+    const linksJson = await linksRes.json();
+    const paidDepositLinks = (Array.isArray(linksJson?.payment_links) ? linksJson.payment_links : []).filter(
+      (l) => l && l.status === 'paid' && l.notes?.kind !== 'subscription'
+    );
+
+    if (paidDepositLinks.length === 0) {
+      return { ok: true, syncedCount: 0, updatedDriverIds: [] };
+    }
+
+    const updatedDriverIds = [];
+    const linksMap = readPaymentLinks();
+    let linksMapChanged = false;
+
+    for (const drv of pendingDrivers) {
+      const drvPhone = normalizePhone(drv.mobileNumber);
+
+      // Priority 1: exact driver_id match in Razorpay notes
+      let matchedLink = paidDepositLinks.find(
+        (l) => String(l.notes?.driver_id || '').trim() === drv.id
+      );
+
+      // Priority 2: exact 10-digit customer phone match when not bound to a different driver_id
+      if (!matchedLink && drvPhone.length === 10) {
+        matchedLink = paidDepositLinks.find((l) => {
+          const noteId = String(l.notes?.driver_id || '').trim();
+          if (noteId && noteId !== drv.id) return false;
+          return normalizePhone(l.customer?.contact || '') === drvPhone;
+        });
+      }
+
+      if (!matchedLink) continue;
+
+      let resolvedPaymentId = matchedLink.payments?.[0]?.payment_id || '';
+      if (!resolvedPaymentId) {
+        try {
+          const detailRes = await fetch(
+            `https://api.razorpay.com/v1/payment_links/${encodeURIComponent(matchedLink.id)}`,
+            { headers: { Authorization: authHeader } }
+          );
+          if (detailRes.ok) {
+            const detailJson = await detailRes.json();
+            resolvedPaymentId = detailJson?.payments?.[0]?.payment_id || '';
+          }
+        } catch {
+          // Fallback to payment_link_id
+        }
+      }
+
+      const paidInr = Number(matchedLink.amount || 0) / 100 || drv.amountInr;
+      const finalRef = resolvedPaymentId || matchedLink.id;
+
+      if (linksMap[matchedLink.id]) {
+        linksMap[matchedLink.id].status = 'paid';
+        linksMap[matchedLink.id].paymentId = finalRef;
+        linksMap[matchedLink.id].paidAt = linksMap[matchedLink.id].paidAt || nowIso();
+        linksMapChanged = true;
+      }
+
+      await markDriverDepositPaidEverywhere({
+        driverId: drv.id,
+        paymentId: finalRef,
+        paymentLinkId: matchedLink.id,
+        amountInr: paidInr,
+      });
+      updatedDriverIds.push(drv.id);
+    }
+
+    if (linksMapChanged) {
+      writePaymentLinks(linksMap);
+    }
+
+    return { ok: true, syncedCount: updatedDriverIds.length, updatedDriverIds };
+  })()
+    .catch(() => ({ ok: false, syncedCount: 0, updatedDriverIds: [] }))
+    .finally(() => {
+      reconcileDepositInFlight = null;
+    });
+
+  return reconcileDepositInFlight;
 }
 
 function nowIso() {
@@ -693,6 +844,9 @@ function hydrateDriver(req, db, d) {
     const m = db.media.find((item) => item.storagePath === d.profilePhotoPath);
     if (m) profilePhotoUrl = decorateMediaUrl(req, m).url;
   }
+  if (!profilePhotoUrl && docs.profile_selfie?.url) {
+    profilePhotoUrl = docs.profile_selfie.url;
+  }
   return { ...d, profilePhotoUrl, documents: docs };
 }
 
@@ -723,6 +877,23 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: { fileSize: 55 * 1024 * 1024 },
+});
+
+const apkStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    const dir = path.join(UPLOADS_DIR, 'app-updates');
+    fs.mkdirSync(dir, { recursive: true });
+    cb(null, dir);
+  },
+  filename: (_req, file, cb) => {
+    const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
+    cb(null, `${Date.now()}-${safeName}`);
+  },
+});
+
+const apkUpload = multer({
+  storage: apkStorage,
+  limits: { fileSize: 250 * 1024 * 1024 },
 });
 
 app.get('/api/health', (_req, res) => {
@@ -1269,6 +1440,62 @@ app.post('/api/assignments/remove', (req, res) => {
 // ============================================================================
 // OTP ENDPOINTS FOR DRIVER ONBOARDING STEP 1 (Live 2Factor.in SMS OTP Only)
 // ============================================================================
+async function syncOtpConfigToSupabase(apiKey, templateName) {
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (!sbUrl || !sbKey || !apiKey) return;
+  try {
+    await fetch(`${sbUrl}/rest/v1/deposit_settings`, {
+      method: 'POST',
+      headers: {
+        apikey: sbKey,
+        Authorization: `Bearer ${sbKey}`,
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify({
+        id: 'otp_config',
+        fixed_amount_inr: 0,
+        title: 'Slick 2Factor OTP Config',
+        upi_id: null,
+        instructions: JSON.stringify({ apiKey, templateName: templateName || '' }),
+        require_before_assignment: false,
+        updated_at: nowIso(),
+      }),
+    });
+  } catch {
+    // Ignore remote mirror error
+  }
+}
+
+async function syncRazorpayConfigToSupabase(keyId, keySecret) {
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (!sbUrl || !sbKey || !keyId || !keySecret) return;
+  try {
+    await fetch(`${sbUrl}/rest/v1/deposit_settings`, {
+      method: 'POST',
+      headers: {
+        apikey: sbKey,
+        Authorization: `Bearer ${sbKey}`,
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify({
+        id: 'razorpay_config',
+        fixed_amount_inr: 0,
+        title: 'Slick Razorpay Gateway Config',
+        upi_id: null,
+        instructions: JSON.stringify({ keyId, keySecret }),
+        require_before_assignment: false,
+        updated_at: nowIso(),
+      }),
+    });
+  } catch {
+    // Ignore remote mirror error
+  }
+}
+
 app.get('/api/otp/config', (_req, res) => {
   const { apiKey, templateName } = getTwoFactorConfig();
   res.json({
@@ -1278,7 +1505,7 @@ app.get('/api/otp/config', (_req, res) => {
   });
 });
 
-app.post('/api/otp/config', (req, res) => {
+app.post('/api/otp/config', async (req, res) => {
   const apiKey = String(req.body?.apiKey || '').trim();
   const templateName = String(req.body?.templateName || '').trim();
   if (!apiKey) {
@@ -1288,6 +1515,7 @@ app.post('/api/otp/config', (req, res) => {
     OTP_CONFIG_FILE,
     JSON.stringify({ apiKey, templateName, updatedAt: nowIso() }, null, 2)
   );
+  await syncOtpConfigToSupabase(apiKey, templateName);
   res.json({ ok: true, configured: true, provider: '2factor', templateName });
 });
 
@@ -1990,6 +2218,706 @@ app.delete('/api/driver-requests/:id', async (req, res) => {
   res.json({ ok: true });
 });
 
+// ============================================================================
+// ZONE MANAGEMENT & PIN CODE GEO BOUNDARY LOOKUP (Synced with Supabase)
+// ============================================================================
+function simplifyRing(coordsLngLat, maxPts = 72) {
+  if (!Array.isArray(coordsLngLat) || coordsLngLat.length < 3) return [];
+  const step = Math.max(1, Math.floor(coordsLngLat.length / maxPts));
+  const sampled = [];
+  for (let i = 0; i < coordsLngLat.length; i += step) {
+    const pt = coordsLngLat[i];
+    if (Array.isArray(pt) && pt.length >= 2) {
+      const lat = Number(pt[1]);
+      const lng = Number(pt[0]);
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        sampled.push([Number(lat.toFixed(6)), Number(lng.toFixed(6))]);
+      }
+    }
+  }
+  if (sampled.length >= 3) {
+    const first = sampled[0];
+    const last = sampled[sampled.length - 1];
+    if (first[0] !== last[0] || first[1] !== last[1]) {
+      sampled.push([...first]);
+    }
+  }
+  return sampled;
+}
+
+function buildCirclePolygon(centerLat, centerLng, radiusKm = 2.8, points = 24) {
+  const ring = [];
+  const latDegPerKm = 1 / 110.574;
+  const lngDegPerKm = 1 / (111.32 * Math.max(0.2, Math.cos((centerLat * Math.PI) / 180)));
+  for (let i = 0; i < points; i += 1) {
+    const angle = (2 * Math.PI * i) / points;
+    const lat = centerLat + Math.sin(angle) * radiusKm * latDegPerKm;
+    const lng = centerLng + Math.cos(angle) * radiusKm * lngDegPerKm;
+    ring.push([Number(lat.toFixed(6)), Number(lng.toFixed(6))]);
+  }
+  if (ring.length > 0) ring.push([...ring[0]]);
+  return [ring];
+}
+
+async function lookupIndianPinArea(rawPin) {
+  const pin = String(rawPin || '').replace(/\D/g, '');
+  if (pin.length !== 6) {
+    throw new Error('Enter a valid 6-digit Indian PIN code.');
+  }
+
+  let city = '';
+  let state = '';
+  try {
+    const pRes = await fetch(`https://api.postalpincode.in/pincode/${pin}`);
+    if (pRes.ok) {
+      const pJson = await pRes.json();
+      const office = pJson?.[0]?.PostOffice?.[0];
+      if (pJson?.[0]?.Status === 'Success' && office) {
+        city = String(office.Block && office.Block !== 'NA' ? `${office.Block}, ${office.District}` : office.District || '').trim();
+        state = String(office.State || '').trim();
+      }
+    }
+  } catch {
+    // Ignore India Post timeout
+  }
+
+  const nomHeaders = {
+    'User-Agent': 'SlickElectricAdmin/1.0 (ops@slickelectric.in)',
+    Accept: 'application/json',
+  };
+
+  let centerLat = null;
+  let centerLng = null;
+  let polygons = [];
+
+  try {
+    const nRes = await fetch(
+      `https://nominatim.openstreetmap.org/search?postalcode=${encodeURIComponent(pin)}&country=India&format=json&polygon_geojson=1&limit=1`,
+      { headers: nomHeaders }
+    );
+    if (nRes.ok) {
+      const rows = await nRes.json();
+      const hit = Array.isArray(rows) ? rows[0] : null;
+      if (hit) {
+        centerLat = Number(hit.lat);
+        centerLng = Number(hit.lon);
+        const geo = hit.geojson;
+        if (geo?.type === 'Polygon' && Array.isArray(geo.coordinates?.[0])) {
+          const ring = simplifyRing(geo.coordinates[0]);
+          if (ring.length >= 4) polygons = [ring];
+        } else if (geo?.type === 'MultiPolygon' && Array.isArray(geo.coordinates)) {
+          for (const poly of geo.coordinates) {
+            if (Array.isArray(poly?.[0])) {
+              const ring = simplifyRing(poly[0]);
+              if (ring.length >= 4) polygons.push(ring);
+            }
+          }
+        }
+        if (polygons.length === 0 && Array.isArray(hit.boundingbox) && hit.boundingbox.length === 4) {
+          const s = Number(hit.boundingbox[0]);
+          const n = Number(hit.boundingbox[1]);
+          const w = Number(hit.boundingbox[2]);
+          const e = Number(hit.boundingbox[3]);
+          if (
+            Number.isFinite(s) &&
+            Number.isFinite(n) &&
+            Number.isFinite(w) &&
+            Number.isFinite(e) &&
+            Math.abs(n - s) > 0.002 &&
+            Math.abs(e - w) > 0.002
+          ) {
+            polygons = [[[s, w], [n, w], [n, e], [s, e], [s, w]]];
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore Nominatim lookup error
+  }
+
+  // Fallback query using City + State if postalcode search had no geometry
+  if ((!Number.isFinite(centerLat) || !Number.isFinite(centerLng)) && (city || state)) {
+    try {
+      const q = [city, state, 'India'].filter(Boolean).join(', ');
+      const nRes = await fetch(
+        `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(q)}&format=json&polygon_geojson=1&limit=1`,
+        { headers: nomHeaders }
+      );
+      if (nRes.ok) {
+        const rows = await nRes.json();
+        const hit = Array.isArray(rows) ? rows[0] : null;
+        if (hit) {
+          centerLat = Number(hit.lat);
+          centerLng = Number(hit.lon);
+        }
+      }
+    } catch {
+      // Ignore fallback error
+    }
+  }
+
+  if (!Number.isFinite(centerLat) || !Number.isFinite(centerLng)) {
+    centerLat = 12.9716;
+    centerLng = 77.5946;
+  }
+
+  if (polygons.length === 0) {
+    polygons = buildCirclePolygon(centerLat, centerLng, 2.8, 24);
+  }
+
+  return {
+    pinCode: pin,
+    city: city || `PIN ${pin}`,
+    state: state || 'India',
+    centerLat: Number(centerLat.toFixed(6)),
+    centerLng: Number(centerLng.toFixed(6)),
+    polygons,
+  };
+}
+
+async function loadZoneStore(db) {
+  const localZones = Array.isArray(db.zones) ? db.zones : [];
+  const localAssignments =
+    db.zoneAssignments && typeof db.zoneAssignments === 'object' ? db.zoneAssignments : {};
+
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (sbUrl && sbKey) {
+    try {
+      const r = await fetch(
+        `${sbUrl}/rest/v1/deposit_settings?id=eq.driver_zones&select=instructions,updated_at&limit=1`,
+        { headers: { apikey: sbKey, Authorization: `Bearer ${sbKey}` } }
+      );
+      if (r.ok) {
+        const rows = await r.json();
+        if (Array.isArray(rows) && rows.length > 0 && rows[0].instructions) {
+          const parsed = JSON.parse(rows[0].instructions);
+          if (parsed && Array.isArray(parsed.zones)) {
+            return {
+              zones: parsed.zones,
+              assignments:
+                parsed.assignments && typeof parsed.assignments === 'object'
+                  ? parsed.assignments
+                  : localAssignments,
+            };
+          }
+        }
+      }
+    } catch {
+      // Fall back to local db
+    }
+  }
+  return { zones: localZones, assignments: localAssignments };
+}
+
+async function persistZoneStore(db, store) {
+  db.zones = Array.isArray(store.zones) ? store.zones : [];
+  db.zoneAssignments =
+    store.assignments && typeof store.assignments === 'object' ? store.assignments : {};
+  writeDb(db);
+
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (sbUrl && sbKey) {
+    try {
+      await fetch(`${sbUrl}/rest/v1/deposit_settings`, {
+        method: 'POST',
+        headers: {
+          apikey: sbKey,
+          Authorization: `Bearer ${sbKey}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates',
+        },
+        body: JSON.stringify({
+          id: 'driver_zones',
+          fixed_amount_inr: 0,
+          title: 'Slick Driver Zones & Assignments',
+          upi_id: null,
+          instructions: JSON.stringify({
+            zones: db.zones,
+            assignments: db.zoneAssignments,
+          }),
+          require_before_assignment: false,
+          updated_at: nowIso(),
+        }),
+      });
+    } catch {
+      // Ignore remote sync failure
+    }
+  }
+  return { zones: db.zones, assignments: db.zoneAssignments };
+}
+
+function normalizeZoneIdList(val) {
+  if (Array.isArray(val)) {
+    return Array.from(new Set(val.map((v) => String(v || '').trim()).filter(Boolean)));
+  }
+  const single = String(val || '').trim();
+  return single ? [single] : [];
+}
+
+function resolveDriverAssignedZones(zoneStore, driverId, mobileNumber) {
+  const assignments = zoneStore?.assignments || {};
+  const cleanPhone = normalizePhone(mobileNumber || '');
+  const idList = Array.from(
+    new Set([
+      ...(driverId ? normalizeZoneIdList(assignments[driverId]) : []),
+      ...(cleanPhone ? normalizeZoneIdList(assignments[`phone:${cleanPhone}`]) : []),
+    ])
+  );
+  if (idList.length === 0) return [];
+  const zonesById = new Map((zoneStore?.zones || []).map((z) => [z.id, z]));
+  return idList.map((id) => zonesById.get(id)).filter(Boolean);
+}
+
+function resolveDriverAssignedZone(zoneStore, driverId, mobileNumber) {
+  return resolveDriverAssignedZones(zoneStore, driverId, mobileNumber)[0] || null;
+}
+
+app.get('/api/zones/lookup-pin/:pin', async (req, res) => {
+  try {
+    const area = await lookupIndianPinArea(req.params.pin);
+    res.json(area);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Unable to lookup PIN code boundary.',
+    });
+  }
+});
+
+app.get('/api/zones', async (_req, res) => {
+  const db = readDb();
+  const store = await loadZoneStore(db);
+  res.json(store);
+});
+
+app.post('/api/zones', async (req, res) => {
+  const db = readDb();
+  const store = await loadZoneStore(db);
+  const body = req.body || {};
+  const name = String(body.name || '').trim();
+  const rawAreas = Array.isArray(body.areas) ? body.areas : [];
+  const rawPins = Array.isArray(body.pincodes)
+    ? body.pincodes
+    : body.pinCode
+      ? [body.pinCode]
+      : [];
+
+  if (!name) {
+    return res.status(400).json({ error: 'Zone name is required.' });
+  }
+
+  let areas = rawAreas.filter((a) => a && /^\d{6}$/.test(String(a.pinCode || '')));
+  if (areas.length === 0 && rawPins.length > 0) {
+    areas = [];
+    for (const p of rawPins) {
+      const clean = String(p || '').replace(/\D/g, '');
+      if (clean.length === 6) {
+        areas.push(await lookupIndianPinArea(clean));
+      }
+    }
+  }
+
+  if (areas.length === 0) {
+    return res.status(400).json({ error: 'At least one valid 6-digit PIN code is required.' });
+  }
+
+  const ts = nowIso();
+  const nextNum =
+    store.zones.reduce((mx, z) => {
+      const m = /(\d+)$/.exec(String(z.code || ''));
+      return Math.max(mx, m ? Number(m[1]) : 0);
+    }, 0) + 1;
+
+  const avgLat = areas.reduce((s, a) => s + Number(a.centerLat || 0), 0) / areas.length;
+  const avgLng = areas.reduce((s, a) => s + Number(a.centerLng || 0), 0) / areas.length;
+
+  const zone = {
+    id: `zone-${crypto.randomUUID().slice(0, 8)}`,
+    code: `SLK-ZN-${String(nextNum).padStart(3, '0')}`,
+    name,
+    city: String(body.city || areas[0]?.city || '').trim(),
+    state: String(body.state || areas[0]?.state || '').trim(),
+    pincodes: areas.map((a) => a.pinCode),
+    areas,
+    centerLat: Number(avgLat.toFixed(6)),
+    centerLng: Number(avgLng.toFixed(6)),
+    isActive: body.isActive !== false,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  store.zones = [zone, ...store.zones];
+  await persistZoneStore(db, store);
+  res.status(201).json(zone);
+});
+
+app.put('/api/zones/:id', async (req, res) => {
+  const db = readDb();
+  const store = await loadZoneStore(db);
+  const zoneId = String(req.params.id || '').trim();
+  const idx = store.zones.findIndex((z) => z.id === zoneId);
+  if (idx < 0) return res.status(404).json({ error: 'Zone not found.' });
+
+  const body = req.body || {};
+  const existing = store.zones[idx];
+  const areas =
+    Array.isArray(body.areas) && body.areas.length > 0 ? body.areas : existing.areas;
+  const avgLat = areas.reduce((s, a) => s + Number(a.centerLat || 0), 0) / areas.length;
+  const avgLng = areas.reduce((s, a) => s + Number(a.centerLng || 0), 0) / areas.length;
+
+  const updated = {
+    ...existing,
+    name: body.name !== undefined ? String(body.name).trim() || existing.name : existing.name,
+    city: body.city !== undefined ? String(body.city).trim() : existing.city || areas[0]?.city,
+    state: body.state !== undefined ? String(body.state).trim() : existing.state || areas[0]?.state,
+    areas,
+    pincodes: areas.map((a) => a.pinCode),
+    centerLat: Number(avgLat.toFixed(6)),
+    centerLng: Number(avgLng.toFixed(6)),
+    isActive: body.isActive !== undefined ? Boolean(body.isActive) : existing.isActive,
+    updatedAt: nowIso(),
+  };
+
+  store.zones[idx] = updated;
+  await persistZoneStore(db, store);
+  res.json(updated);
+});
+
+app.delete('/api/zones/:id', async (req, res) => {
+  const db = readDb();
+  const store = await loadZoneStore(db);
+  const zoneId = String(req.params.id || '').trim();
+  store.zones = store.zones.filter((z) => z.id !== zoneId);
+  const nextAssignments = {};
+  for (const [k, v] of Object.entries(store.assignments || {})) {
+    const kept = normalizeZoneIdList(v).filter((id) => id !== zoneId);
+    if (kept.length > 0) nextAssignments[k] = kept;
+  }
+  store.assignments = nextAssignments;
+  await persistZoneStore(db, store);
+  res.json({ ok: true });
+});
+
+app.post('/api/drivers/:id/zone', async (req, res) => {
+  const db = readDb();
+  const store = await loadZoneStore(db);
+  const driverId = String(req.params.id || '').trim();
+  const requestedIds = Array.isArray(req.body?.zoneIds)
+    ? normalizeZoneIdList(req.body.zoneIds)
+    : req.body?.zoneId
+      ? normalizeZoneIdList(req.body.zoneId)
+      : [];
+  const cleanPhone = normalizePhone(req.body?.mobileNumber || '');
+
+  const validZoneSet = new Set((store.zones || []).map((z) => z.id));
+  const invalidId = requestedIds.find((id) => !validZoneSet.has(id));
+  if (invalidId) {
+    return res.status(404).json({ error: `Selected zone (${invalidId}) not found.` });
+  }
+
+  const nextAssignments = { ...(store.assignments || {}) };
+  if (requestedIds.length > 0) {
+    nextAssignments[driverId] = requestedIds;
+    if (cleanPhone.length === 10) {
+      nextAssignments[`phone:${cleanPhone}`] = requestedIds;
+    }
+  } else {
+    delete nextAssignments[driverId];
+    if (cleanPhone.length === 10) {
+      delete nextAssignments[`phone:${cleanPhone}`];
+    }
+  }
+  store.assignments = nextAssignments;
+  await persistZoneStore(db, store);
+
+  const zonesById = new Map((store.zones || []).map((z) => [z.id, z]));
+  const assignedZones = requestedIds.map((id) => zonesById.get(id)).filter(Boolean);
+  const assignedZone = assignedZones[0] || null;
+  res.json({
+    ok: true,
+    assignedZoneId: assignedZone?.id || undefined,
+    assignedZone,
+    assignedZoneIds: assignedZones.map((z) => z.id),
+    assignedZones,
+  });
+});
+
+async function loadZoneAlertsStore(db) {
+  const localAlerts = Array.isArray(db.zoneAlerts) ? db.zoneAlerts : [];
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (sbUrl && sbKey) {
+    try {
+      const r = await fetch(
+        `${sbUrl}/rest/v1/deposit_settings?id=eq.driver_zone_alerts&select=instructions&limit=1`,
+        { headers: { apikey: sbKey, Authorization: `Bearer ${sbKey}` } }
+      );
+      if (r.ok) {
+        const rows = await r.json();
+        if (Array.isArray(rows) && rows.length > 0 && rows[0].instructions) {
+          const parsed = JSON.parse(rows[0].instructions);
+          if (parsed && Array.isArray(parsed.alerts)) {
+            return parsed.alerts;
+          }
+        }
+      }
+    } catch {
+      // Fall back to local db
+    }
+  }
+  return localAlerts;
+}
+
+async function persistZoneAlertsStore(db, alerts) {
+  db.zoneAlerts = Array.isArray(alerts) ? alerts.slice(0, 150) : [];
+  writeDb(db);
+
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (sbUrl && sbKey) {
+    try {
+      await fetch(`${sbUrl}/rest/v1/deposit_settings`, {
+        method: 'POST',
+        headers: {
+          apikey: sbKey,
+          Authorization: `Bearer ${sbKey}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates',
+        },
+        body: JSON.stringify({
+          id: 'driver_zone_alerts',
+          fixed_amount_inr: 0,
+          title: 'Slick Driver Zone-Out Alerts',
+          upi_id: null,
+          instructions: JSON.stringify({ alerts: db.zoneAlerts }),
+          require_before_assignment: false,
+          updated_at: nowIso(),
+        }),
+      });
+    } catch {
+      // Ignore remote sync failure
+    }
+  }
+  return db.zoneAlerts;
+}
+
+app.get('/api/zone-alerts', async (_req, res) => {
+  const db = readDb();
+  const alerts = await loadZoneAlertsStore(db);
+  const sorted = [...alerts].sort((a, b) =>
+    String(b.triggeredAt || '').localeCompare(String(a.triggeredAt || ''))
+  );
+  res.json(sorted);
+});
+
+app.post('/api/zone-alerts', async (req, res) => {
+  const db = readDb();
+  const existing = await loadZoneAlertsStore(db);
+  const body = req.body || {};
+  const driverId = body.driverId ? String(body.driverId).trim() : undefined;
+  const driverPhone = String(body.driverPhone || '').trim();
+  const cleanPhone = normalizePhone(driverPhone);
+
+  if (body.action === 'resolve') {
+    const resolvedAt = String(body.resolvedAt || nowIso());
+    const next = existing.map((a) => {
+      const aPhone = normalizePhone(a.driverPhone || '');
+      const sameDriver =
+        (driverId && a.driverId === driverId) ||
+        (cleanPhone.length === 10 && aPhone === cleanPhone);
+      if (sameDriver && a.status === 'Active') {
+        return { ...a, status: 'Resolved', resolvedAt };
+      }
+      return a;
+    });
+    const saved = await persistZoneAlertsStore(db, next);
+    return res.json({ ok: true, alerts: saved });
+  }
+
+  const triggeredAt = String(body.triggeredAt || nowIso());
+  const nowMs = new Date(triggeredAt).getTime();
+  const dup = existing.find((a) => {
+    const aPhone = normalizePhone(a.driverPhone || '');
+    const sameDriver =
+      (driverId && a.driverId === driverId) ||
+      (cleanPhone.length === 10 && aPhone === cleanPhone);
+    const ageMs = nowMs - new Date(a.triggeredAt || 0).getTime();
+    return sameDriver && a.status === 'Active' && ageMs >= 0 && ageMs < 3 * 60 * 1000;
+  });
+  if (dup) {
+    return res.json({ ok: true, alert: dup, deduplicated: true });
+  }
+
+  const record = {
+    id: String(body.id || `za-${crypto.randomUUID().slice(0, 8)}`),
+    driverId,
+    slickDriverId: body.slickDriverId ? String(body.slickDriverId) : undefined,
+    driverName: String(body.driverName || 'Slick Driver'),
+    driverPhone: driverPhone || (cleanPhone ? `+91 ${cleanPhone}` : ''),
+    vehicleRegNo: String(body.vehicleRegNo || ''),
+    zoneNames: Array.isArray(body.zoneNames) ? body.zoneNames : [],
+    pincodes: Array.isArray(body.pincodes) ? body.pincodes : [],
+    lat: Number(body.lat || 0),
+    lng: Number(body.lng || 0),
+    message: String(
+      body.message ||
+        'Driver crossed outside assigned operating zone. Vehicle shut-off & penalty warning issued.'
+    ),
+    status: 'Active',
+    triggeredAt,
+  };
+
+  const saved = await persistZoneAlertsStore(db, [record, ...existing]);
+  return res.status(201).json({ ok: true, alert: record, alerts: saved });
+});
+
+app.patch('/api/zone-alerts/:id', async (req, res) => {
+  const db = readDb();
+  const existing = await loadZoneAlertsStore(db);
+  const alertId = String(req.params.id || '').trim();
+  const nextStatus = req.body?.status === 'Active' ? 'Active' : 'Resolved';
+  const resolvedAt = nextStatus === 'Resolved' ? nowIso() : undefined;
+
+  let updatedRecord = null;
+  const next = existing.map((a) => {
+    if (a.id === alertId) {
+      updatedRecord = { ...a, status: nextStatus, resolvedAt };
+      return updatedRecord;
+    }
+    return a;
+  });
+  if (!updatedRecord) {
+    return res.status(404).json({ error: 'Alert not found.' });
+  }
+  await persistZoneAlertsStore(db, next);
+  res.json(updatedRecord);
+});
+
+async function loadAppReleaseConfig(db) {
+  const localRelease =
+    db.appRelease && typeof db.appRelease === 'object' ? db.appRelease : null;
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (sbUrl && sbKey) {
+    try {
+      const r = await fetch(
+        `${sbUrl}/rest/v1/deposit_settings?id=eq.driver_app_release&select=instructions,updated_at&limit=1`,
+        { headers: { apikey: sbKey, Authorization: `Bearer ${sbKey}` } }
+      );
+      if (r.ok) {
+        const rows = await r.json();
+        if (Array.isArray(rows) && rows.length > 0 && rows[0].instructions) {
+          const parsed = JSON.parse(rows[0].instructions);
+          if (parsed && typeof parsed === 'object') {
+            return {
+              ...parsed,
+              publishedAt: parsed.publishedAt || rows[0].updated_at,
+            };
+          }
+        }
+      }
+    } catch {
+      // Fall back to local db
+    }
+  }
+  return localRelease;
+}
+
+async function persistAppReleaseConfig(db, release) {
+  db.appRelease = release;
+  writeDb(db);
+
+  const sbUrl = readDotEnvKey('VITE_SUPABASE_URL');
+  const sbKey = readDotEnvKey('VITE_SUPABASE_ANON_KEY');
+  if (sbUrl && sbKey) {
+    try {
+      await fetch(`${sbUrl}/rest/v1/deposit_settings`, {
+        method: 'POST',
+        headers: {
+          apikey: sbKey,
+          Authorization: `Bearer ${sbKey}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates',
+        },
+        body: JSON.stringify({
+          id: 'driver_app_release',
+          fixed_amount_inr: Number(release?.versionCode || 1),
+          title: 'Slick Driver App Release',
+          upi_id: null,
+          instructions: JSON.stringify(release || {}),
+          require_before_assignment: Boolean(release?.mandatory !== false),
+          updated_at: nowIso(),
+        }),
+      });
+    } catch {
+      // Ignore remote sync error
+    }
+  }
+  return db.appRelease;
+}
+
+app.get('/api/app-release', async (_req, res) => {
+  const db = readDb();
+  const rel = await loadAppReleaseConfig(db);
+  res.json(
+    rel || {
+      versionName: '1.0.0',
+      versionCode: 1,
+      apkUrl: '',
+      releaseNotes: '',
+      mandatory: true,
+    }
+  );
+});
+
+app.post('/api/app-release', async (req, res) => {
+  const db = readDb();
+  const body = req.body || {};
+  const versionName = String(body.versionName || '').trim() || '1.0.0';
+  const versionCode = Math.max(1, Number(body.versionCode || 1));
+  const apkUrl = String(body.apkUrl || '').trim();
+  const releaseNotes = String(body.releaseNotes || '').trim();
+  const mandatory = body.mandatory !== false;
+
+  const release = {
+    versionName,
+    versionCode,
+    apkUrl,
+    releaseNotes,
+    mandatory,
+    publishedAt: nowIso(),
+  };
+
+  const saved = await persistAppReleaseConfig(db, release);
+  res.json(saved);
+});
+
+app.post('/api/app-release/upload-apk', apkUpload.single('file'), (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ error: 'No APK file uploaded.' });
+  }
+  const baseApiUrl = `${req.protocol}://${req.get('host')}`;
+  const downloadUrl = `${baseApiUrl}/api/app-release/download/${encodeURIComponent(req.file.filename)}`;
+  res.json({
+    ok: true,
+    fileName: req.file.originalname,
+    storedName: req.file.filename,
+    sizeBytes: req.file.size,
+    downloadUrl,
+  });
+});
+
+app.get('/api/app-release/download/:filename', (req, res) => {
+  const safeName = path.basename(String(req.params.filename || ''));
+  const filePath = path.join(UPLOADS_DIR, 'app-updates', safeName);
+  if (!fs.existsSync(filePath)) {
+    return res.status(404).json({ error: 'APK file not found.' });
+  }
+  res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+  res.download(filePath, safeName);
+});
+
 app.get('/api/driver-subscriptions', (_req, res) => {
   const db = readDb();
   const result = {};
@@ -2677,6 +3605,11 @@ app.get('/api/payments/razorpay/callback', async (req, res) => {
   `);
 });
 
+app.post('/api/payments/razorpay/reconcile-deposits', async (_req, res) => {
+  const result = await reconcilePendingRazorpayDeposits();
+  res.json(result);
+});
+
 app.post('/api/payments/razorpay/sync-status', async (req, res) => {
   const driverId = String(req.body?.driverId || '').trim();
   const requestedLinkId = String(req.body?.paymentLinkId || '').trim();
@@ -2700,6 +3633,10 @@ app.post('/api/payments/razorpay/sync-status', async (req, res) => {
 
   const candidateIds = Array.from(new Set([safeRequestedLinkId, ...driverLinks].filter(Boolean)));
   if (candidateIds.length === 0) {
+    const rec = await reconcilePendingRazorpayDeposits();
+    if (driverId && rec.updatedDriverIds.includes(driverId)) {
+      return res.json({ paid: true, status: 'paid' });
+    }
     return res.status(400).json({ error: 'No Razorpay payment link found for this driver yet.' });
   }
 
@@ -2752,6 +3689,10 @@ app.post('/api/payments/razorpay/sync-status', async (req, res) => {
       }
     }
 
+    const rec = await reconcilePendingRazorpayDeposits();
+    if (driverId && rec.updatedDriverIds.includes(driverId)) {
+      return res.json({ paid: true, status: 'paid' });
+    }
     return res.json({ paid: false, status: latestStatus });
   } catch (err) {
     return res.status(502).json({
@@ -3094,6 +4035,26 @@ function buildSyncPayload(req, db, driver) {
       : null,
     kycSummary,
     subscription: resolveDriverSubscription(db, driver),
+    ...(() => {
+      const assignedZones = resolveDriverAssignedZones(
+        { zones: db.zones || [], assignments: db.zoneAssignments || {} },
+        hydrated.id,
+        hydrated.mobileNumber
+      );
+      const fallbackId = hydrated.assignedZoneId;
+      const resolvedZones =
+        assignedZones.length > 0
+          ? assignedZones
+          : fallbackId
+            ? (db.zones || []).filter((z) => z.id === fallbackId)
+            : [];
+      return {
+        assignedZoneId: resolvedZones[0]?.id,
+        assignedZone: resolvedZones[0] || null,
+        assignedZoneIds: resolvedZones.map((z) => z.id),
+        assignedZones: resolvedZones,
+      };
+    })(),
     updatedAt: hydrated.updatedAt,
   };
 }
@@ -3186,6 +4147,13 @@ app.post('/api/auth/driver-otp/verify', async (req, res) => {
     if (tfRes.ok && tfJson.Status === 'Success') {
       otpStore.delete(`app:${phone}`);
       const db = readDb();
+      const sbPayload = await fetchFullSupabaseDriverPayload(db, phone);
+      if (sbPayload) {
+        return res.json({
+          verified: true,
+          driver: sbPayload,
+        });
+      }
       const localDriver = db.drivers.find((d) => normalizePhone(d.mobileNumber) === phone);
       return res.json({
         verified: true,
@@ -3318,6 +4286,16 @@ async function fetchFullSupabaseDriverPayload(db, cleanPhone) {
     }
 
     const docs = d.driver_documents || [];
+    const selfieDoc = docs.find(
+      (x) => x.doc_type === 'profile_selfie' && typeof x.storage_path === 'string' && x.storage_path
+    );
+    const profilePhotoStoragePath =
+      (typeof d.profile_photo_path === 'string' && d.profile_photo_path) ||
+      (selfieDoc ? String(selfieDoc.storage_path) : undefined);
+    const profilePhotoUrl = profilePhotoStoragePath
+      ? await signSupabaseStorageUrl(sbUrl, sbKey, 'driver-documents', profilePhotoStoragePath)
+      : undefined;
+
     const kycSummary = {
       verified: docs.filter((x) => x.verification_status === 'Verified').length,
       uploaded: docs.filter(
@@ -3334,6 +4312,13 @@ async function fetchFullSupabaseDriverPayload(db, cleanPhone) {
       mobileNumber: String(d.mobile_number),
       subscription: d.subscription || null,
     });
+    const zoneStore = await loadZoneStore(db);
+    const assignedZones = resolveDriverAssignedZones(
+      zoneStore,
+      String(d.id),
+      String(d.mobile_number)
+    );
+    const assignedZone = assignedZones[0] || null;
 
     return {
       found: true,
@@ -3342,6 +4327,7 @@ async function fetchFullSupabaseDriverPayload(db, cleanPhone) {
       fullName: String(d.full_name),
       mobileNumber: String(d.mobile_number),
       email: d.email || '',
+      profilePhotoUrl,
       applicationStatus: String(d.application_status),
       depositStatus: d.deposit_status || 'Pending',
       depositAmountInr: d.deposit_amount_inr ? Number(d.deposit_amount_inr) : 5000,
@@ -3362,6 +4348,10 @@ async function fetchFullSupabaseDriverPayload(db, cleanPhone) {
       assignedCharger,
       kycSummary,
       subscription,
+      assignedZoneId: assignedZone?.id,
+      assignedZone,
+      assignedZoneIds: assignedZones.map((z) => z.id),
+      assignedZones,
       updatedAt: String(d.updated_at || nowIso()),
     };
   } catch {
@@ -3462,4 +4452,18 @@ app.get('/api/sync/drivers', (req, res) => {
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Slick Admin API & JBD Driver Sync listening on http://localhost:${PORT}`);
+  const tf = getTwoFactorConfig();
+  if (tf.apiKey) {
+    void syncOtpConfigToSupabase(tf.apiKey, tf.templateName);
+  }
+  const rzp = getRazorpayConfig();
+  if (rzp.keyId && rzp.keySecret) {
+    void syncRazorpayConfigToSupabase(rzp.keyId, rzp.keySecret);
+  }
+  setTimeout(() => {
+    void reconcilePendingRazorpayDeposits();
+  }, 2500);
+  setInterval(() => {
+    void reconcilePendingRazorpayDeposits();
+  }, 45000);
 });

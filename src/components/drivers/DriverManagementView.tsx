@@ -37,6 +37,8 @@ import type {
   DriverDocType,
   SubscriptionPlan,
   Vehicle,
+  ZoneOutAlertRecord,
+  ZoneRecord,
 } from '../../types';
 import { api } from '../../services/api';
 import { formatReadableDate } from '../../utils/billing';
@@ -50,12 +52,16 @@ import {
 } from '../ui/Common';
 import { DriverEditView } from './DriverEditView';
 import { DriverOnboardingFlow } from './DriverOnboardingFlow';
+import { ZoneMapPreview } from '../zones/ZoneMapPreview';
 
 interface DriverManagementViewProps {
   drivers: Driver[];
   vehicles: Vehicle[];
   batteries: Battery[];
   chargers: Charger[];
+  zones?: ZoneRecord[];
+  zoneAlerts?: ZoneOutAlertRecord[];
+  onResolveZoneAlert?: (id: string) => Promise<void>;
   depositSettings: DepositSettings;
   subscriptionPlans: SubscriptionPlan[];
   initialOnboardingOpen?: boolean;
@@ -106,6 +112,9 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
   vehicles,
   batteries,
   chargers,
+  zones = [],
+  zoneAlerts = [],
+  onResolveZoneAlert,
   depositSettings,
   subscriptionPlans,
   initialOnboardingOpen = false,
@@ -154,6 +163,10 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
   const [mapConnecting, setMapConnecting] = useState(false);
   const [mapDraftUrl, setMapDraftUrl] = useState('');
   const [mapBusy, setMapBusy] = useState(false);
+  const [editingZone, setEditingZone] = useState(false);
+  const [zoneDraftIds, setZoneDraftIds] = useState<string[]>([]);
+  const [zoneBusy, setZoneBusy] = useState(false);
+  const [showZoneMap, setShowZoneMap] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<{
     title: string;
     url: string;
@@ -187,7 +200,17 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
     setAssetDraftId('');
     setMapConnecting(false);
     setMapDraftUrl(selectedDriver?.liveMapUrl || '');
-  }, [selectedDriver?.id, selectedDriver?.email, selectedDriver?.razorpayPaymentLinkId, selectedDriver?.razorpayPaymentLinkUrl, selectedDriver?.liveMapUrl]);
+    setEditingZone(false);
+    setZoneDraftIds(
+      selectedDriver?.assignedZones && selectedDriver.assignedZones.length > 0
+        ? selectedDriver.assignedZones.map((z) => z.id)
+        : selectedDriver?.assignedZone?.id
+          ? [selectedDriver.assignedZone.id]
+          : selectedDriver?.assignedZoneIds ||
+            (selectedDriver?.assignedZoneId ? [selectedDriver.assignedZoneId] : [])
+    );
+    setShowZoneMap(false);
+  }, [selectedDriver?.id, selectedDriver?.email, selectedDriver?.razorpayPaymentLinkId, selectedDriver?.razorpayPaymentLinkUrl, selectedDriver?.liveMapUrl, selectedDriver?.assignedZone?.id, selectedDriver?.assignedZoneId, selectedDriver?.assignedZoneIds]);
 
   const syncDepositFromRazorpay = React.useCallback(
     async (silent = false) => {
@@ -538,6 +561,57 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
               }`}
             />
           </div>
+          {(() => {
+            const driverZones =
+              selectedDriver.assignedZones && selectedDriver.assignedZones.length > 0
+                ? selectedDriver.assignedZones
+                : selectedDriver.assignedZone
+                  ? [selectedDriver.assignedZone]
+                  : [];
+            if (driverZones.length === 0) return null;
+            const allPins = Array.from(
+              new Set(driverZones.flatMap((z) => z.pincodes || []))
+            );
+            return (
+              <div className="mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <MapPin className="w-3.5 h-3.5 text-[#3F6212]" />
+                  <span className="font-semibold text-slate-600">
+                    {driverZones.length > 1 ? 'Assigned Zones:' : 'Assigned Zone:'}
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {driverZones.map((z) => (
+                      <span
+                        key={z.id}
+                        className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-900 font-bold text-[11px]"
+                      >
+                        {z.name}
+                      </span>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {allPins.map((pin) => (
+                      <span
+                        key={pin}
+                        className="px-2 py-0.5 rounded-full bg-[#ECFCCB] text-[#3F6212] font-mono font-bold text-[11px]"
+                      >
+                        {pin}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <span className="text-[11px] text-slate-500">
+                  {Array.from(
+                    new Set(
+                      driverZones
+                        .map((z) => [z.city, z.state].filter(Boolean).join(', '))
+                        .filter(Boolean)
+                    )
+                  ).join(' • ')}
+                </span>
+              </div>
+            );
+          })()}
         </div>
 
         {savedBanner && (
@@ -872,6 +946,255 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                 )}
               </div>
             </div>
+
+            {/* Assigned Operating Zones Card (Multi-Zone Support + Live Boundary Map) */}
+            {(() => {
+              const driverZones =
+                selectedDriver.assignedZones && selectedDriver.assignedZones.length > 0
+                  ? selectedDriver.assignedZones
+                  : selectedDriver.assignedZone
+                    ? [selectedDriver.assignedZone]
+                    : [];
+              const combinedAreas = driverZones.flatMap((z) => z.areas || []);
+              const draftSelectedZones = zones.filter((z) => zoneDraftIds.includes(z.id));
+              const draftAreas = draftSelectedZones.flatMap((z) => z.areas || []);
+
+              return (
+                <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-950 flex items-center gap-2">
+                        <MapPin className="w-4 h-4 text-[#3F6212]" />
+                        Assigned Operating Zones
+                        {driverZones.length > 0 && (
+                          <span className="px-2 py-0.5 rounded-full bg-[#ECFCCB] text-[#3F6212] text-[11px] font-bold">
+                            {driverZones.length} {driverZones.length === 1 ? 'Zone' : 'Zones'}
+                          </span>
+                        )}
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        {driverZones.length > 0
+                          ? driverZones
+                              .map((z) => `${z.name} (${z.code} • PINs: ${z.pincodes.join(', ')})`)
+                              .join('  |  ')
+                          : 'Assign one or multiple PIN-code zones created in Zones so this driver sees them in Profile & Homepage.'}
+                      </p>
+                    </div>
+
+                    {!editingZone && (
+                      <div className="flex items-center gap-2 shrink-0">
+                        {driverZones.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowZoneMap((prev) => !prev)}
+                            className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:border-slate-900 text-xs font-semibold text-slate-700"
+                          >
+                            {showZoneMap ? 'Hide Zone Map' : 'View Zone Map'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setZoneDraftIds(driverZones.map((z) => z.id));
+                            setEditingZone(true);
+                          }}
+                          className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-colors ${
+                            driverZones.length > 0
+                              ? 'border border-slate-200 bg-white hover:border-slate-900 text-slate-800'
+                              : 'bg-[#C8F23A] hover:bg-[#bef024] text-slate-950'
+                          }`}
+                        >
+                          {driverZones.length > 0 ? 'Manage Zones' : '+ Assign Zones'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {editingZone && (
+                    <div className="space-y-3 pt-1">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-xs font-semibold text-slate-600">
+                          Select one or multiple zones ({zoneDraftIds.length} selected)
+                        </span>
+                        <div className="flex items-center gap-2">
+                          {zones.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setZoneDraftIds(zones.map((z) => z.id))}
+                              className="text-[11px] font-semibold text-[#3F6212] hover:underline"
+                            >
+                              Select All
+                            </button>
+                          )}
+                          {zoneDraftIds.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setZoneDraftIds([])}
+                              className="text-[11px] font-semibold text-slate-500 hover:text-rose-600"
+                            >
+                              Clear All
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {zones.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-500">
+                          No zones created yet. Create zones first in the <strong>Zones</strong> menu.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                          {zones.map((z) => {
+                            const checked = zoneDraftIds.includes(z.id);
+                            return (
+                              <button
+                                key={z.id}
+                                type="button"
+                                onClick={() =>
+                                  setZoneDraftIds((prev) =>
+                                    prev.includes(z.id)
+                                      ? prev.filter((id) => id !== z.id)
+                                      : [...prev, z.id]
+                                  )
+                                }
+                                className={`text-left rounded-xl border px-3 py-2.5 transition-all flex items-start gap-2.5 ${
+                                  checked
+                                    ? 'border-[#84CC16] bg-[#F7FEE7] ring-1 ring-[#C8F23A]'
+                                    : 'border-slate-200 bg-white hover:border-slate-300'
+                                }`}
+                              >
+                                <span
+                                  className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
+                                    checked
+                                      ? 'bg-[#C8F23A] border-[#65A30D] text-slate-950'
+                                      : 'border-slate-300 bg-white'
+                                  }`}
+                                >
+                                  {checked && <CheckCircle2 className="w-3 h-3" />}
+                                </span>
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="text-xs font-bold text-slate-950 truncate">
+                                      {z.name}
+                                    </span>
+                                    <span className="text-[10px] font-mono text-[#3F6212] shrink-0">
+                                      {z.code}
+                                    </span>
+                                  </div>
+                                  <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                                    PINs: {z.pincodes.join(', ')}
+                                    {z.city ? ` • ${z.city}` : ''}
+                                  </p>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {draftAreas.length > 0 && (
+                        <ZoneMapPreview areas={draftAreas} height={260} />
+                      )}
+
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={zoneBusy}
+                          onClick={async () => {
+                            setZoneBusy(true);
+                            try {
+                              await api.assignDriverZone(selectedDriver.id, {
+                                zoneIds: zoneDraftIds,
+                                mobileNumber: selectedDriver.mobileNumber,
+                              });
+                              setEditingZone(false);
+                              setSavedBanner(
+                                zoneDraftIds.length > 0
+                                  ? `${zoneDraftIds.length} operating zone${zoneDraftIds.length === 1 ? '' : 's'} assigned & synced to Slick Driver app.`
+                                  : 'All assigned zones cleared.'
+                              );
+                              await onRefresh();
+                            } finally {
+                              setZoneBusy(false);
+                            }
+                          }}
+                          className="px-4 py-2.5 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold disabled:opacity-50"
+                        >
+                          {zoneBusy
+                            ? 'Saving...'
+                            : `Save ${zoneDraftIds.length === 0 ? 'Zones' : `${zoneDraftIds.length} Zone${zoneDraftIds.length === 1 ? '' : 's'}`}`}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={zoneBusy}
+                          onClick={() => setEditingZone(false)}
+                          className="px-3.5 py-2.5 rounded-xl border border-slate-200 text-slate-600 text-xs font-semibold hover:bg-slate-50"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {!editingZone && showZoneMap && combinedAreas.length > 0 && (
+                    <ZoneMapPreview areas={combinedAreas} height={280} />
+                  )}
+
+                  {(() => {
+                    const cleanDrvPhone = selectedDriver.mobileNumber.replace(/\D/g, '').slice(-10);
+                    const drvAlerts = zoneAlerts.filter(
+                      (a) =>
+                        a.driverId === selectedDriver.id ||
+                        (cleanDrvPhone &&
+                          a.driverPhone.replace(/\D/g, '').slice(-10) === cleanDrvPhone)
+                    );
+                    if (drvAlerts.length === 0) return null;
+                    return (
+                      <div className="pt-2 border-t border-slate-100 space-y-2">
+                        <p className="text-xs font-bold text-red-700">
+                          Zone-Out Alerts ({drvAlerts.filter((a) => a.status === 'Active').length} Active)
+                        </p>
+                        {drvAlerts.slice(0, 5).map((a) => (
+                          <div
+                            key={a.id}
+                            className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-xs ${
+                              a.status === 'Active'
+                                ? 'border-red-200 bg-red-50'
+                                : 'border-slate-200 bg-slate-50'
+                            }`}
+                          >
+                            <div>
+                              <p className="font-semibold text-slate-900">
+                                {a.status === 'Active' ? 'Active Breach' : 'Resolved'} •{' '}
+                                {new Date(a.triggeredAt).toLocaleString('en-IN', {
+                                  day: '2-digit',
+                                  month: 'short',
+                                  year: 'numeric',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </p>
+                              <p className="text-[11px] text-slate-600">
+                                {a.message} ({a.lat.toFixed(4)}, {a.lng.toFixed(4)})
+                              </p>
+                            </div>
+                            {a.status === 'Active' && onResolveZoneAlert && (
+                              <button
+                                type="button"
+                                onClick={() => void onResolveZoneAlert(a.id)}
+                                className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-[11px] font-bold shrink-0"
+                              >
+                                Resolve
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()}
+                </div>
+              );
+            })()}
 
             {/* Live Driver Map (Read-Only + Compact Connect Map Action) */}
             <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-3">

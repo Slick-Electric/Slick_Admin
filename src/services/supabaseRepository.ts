@@ -860,9 +860,10 @@ async function hydrateDriverRow(r: Record<string, unknown>): Promise<Driver> {
   }
 
   const profilePhotoPath = r.profile_photo_path ? String(r.profile_photo_path) : undefined;
-  const profilePhotoUrl = profilePhotoPath
-    ? await createSignedUrl(SUPABASE_BUCKETS.driver, profilePhotoPath)
-    : undefined;
+  const profilePhotoUrl =
+    (profilePhotoPath
+      ? await createSignedUrl(SUPABASE_BUCKETS.driver, profilePhotoPath)
+      : undefined) || documents.profile_selfie?.url;
 
   return {
     id: String(r.id),

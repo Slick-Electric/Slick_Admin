@@ -8,10 +8,12 @@ import {
   ClipboardList,
   CreditCard,
   Database,
+  Download,
   FileText,
   IndianRupee,
   Layers,
   LayoutDashboard,
+  MapPin,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
@@ -19,11 +21,13 @@ import {
   RefreshCw,
   Settings,
   Smartphone,
+  Upload,
   User,
   Users,
   X,
 } from 'lucide-react';
 import type {
+  AppReleaseConfig,
   Battery,
   Charger,
   ComponentAssignment,
@@ -33,6 +37,8 @@ import type {
   SubscriptionPlan,
   TermsSettings,
   Vehicle,
+  ZoneOutAlertRecord,
+  ZoneRecord,
 } from './types';
 import { api } from './services/api';
 import { isSupabaseConfigured } from './lib/supabase';
@@ -48,6 +54,7 @@ import { DriverManagementView } from './components/drivers/DriverManagementView'
 import { FixedDepositView } from './components/deposits/FixedDepositView';
 import { TermsSettingsView } from './components/terms/TermsSettingsView';
 import { ServiceLeaveRequestsView } from './components/requests/ServiceLeaveRequestsView';
+import { ZoneManagementView } from './components/zones/ZoneManagementView';
 
 type SidebarSection =
   | 'dashboard'
@@ -56,6 +63,7 @@ type SidebarSection =
   | 'batteries'
   | 'chargers'
   | 'drivers'
+  | 'zones'
   | 'requests'
   | 'terms'
   | 'settings';
@@ -67,6 +75,7 @@ export function App() {
       saved === 'batteries' ||
       saved === 'chargers' ||
       saved === 'drivers' ||
+      saved === 'zones' ||
       saved === 'requests' ||
       saved === 'deposits' ||
       saved === 'terms' ||
@@ -101,6 +110,19 @@ export function App() {
   const [batteries, setBatteries] = useState<Battery[]>([]);
   const [assignments, setAssignments] = useState<ComponentAssignment[]>([]);
   const [drivers, setDrivers] = useState<Driver[]>([]);
+  const [zones, setZones] = useState<ZoneRecord[]>([]);
+  const [zoneAssignments, setZoneAssignments] = useState<Record<string, string | string[]>>({});
+  const [zoneAlerts, setZoneAlerts] = useState<ZoneOutAlertRecord[]>([]);
+  const [appRelease, setAppRelease] = useState<AppReleaseConfig>({
+    versionName: '1.0.0',
+    versionCode: 1,
+    apkUrl: '',
+    releaseNotes: '',
+    mandatory: true,
+  });
+  const [releaseBusy, setReleaseBusy] = useState(false);
+  const [apkUploading, setApkUploading] = useState(false);
+  const [releaseNotice, setReleaseNotice] = useState<string | null>(null);
   const [driverRequests, setDriverRequests] = useState<DriverRequestRecord[]>([]);
   const [subscriptionPlans, setSubscriptionPlans] = useState<SubscriptionPlan[]>([]);
   const [termsSettings, setTermsSettings] = useState<TermsSettings>({
@@ -127,7 +149,11 @@ export function App() {
     try {
       setApiError(null);
       setSchemaMissing(false);
-      const [v, c, b, a, d, dep, plans, terms, reqs] = await Promise.all([
+      await Promise.race([
+        api.reconcileRazorpayDeposits().catch(() => null),
+        new Promise((resolve) => setTimeout(resolve, 2500)),
+      ]);
+      const [v, c, b, a, d, dep, plans, terms, reqs, zoneStore, zAlerts] = await Promise.all([
         api.getVehicles(),
         api.getChargers(),
         api.getBatteries(),
@@ -142,16 +168,76 @@ export function App() {
           updatedAt: new Date().toISOString(),
         })),
         api.getDriverRequests().catch(() => [] as DriverRequestRecord[]),
+        api.getZonesStore().catch(() => ({
+          zones: [] as ZoneRecord[],
+          assignments: {} as Record<string, string | string[]>,
+        })),
+        api.getZoneAlerts().catch(() => [] as ZoneOutAlertRecord[]),
+        api.getAppRelease().catch(() => ({
+          versionName: '1.0.0',
+          versionCode: 1,
+          apkUrl: '',
+          releaseNotes: '',
+          mandatory: true,
+        })),
       ]);
+      const toZoneIdList = (val?: string | string[] | null): string[] => {
+        if (Array.isArray(val)) return val.map((x) => String(x || '').trim()).filter(Boolean);
+        const s = String(val || '').trim();
+        return s ? [s] : [];
+      };
+      const zList = zoneStore.zones || [];
+      const zAssign = zoneStore.assignments || {};
+      const zonesById = new Map(zList.map((z) => [z.id, z]));
+      const hydratedDrivers = d.map((drv) => {
+        const cleanPhone = drv.mobileNumber.replace(/\D/g, '').slice(-10);
+        const idsFromStore = Array.from(
+          new Set([
+            ...toZoneIdList(zAssign[drv.id]),
+            ...(cleanPhone ? toZoneIdList(zAssign[`phone:${cleanPhone}`]) : []),
+          ])
+        );
+        const fallbackIds =
+          idsFromStore.length > 0
+            ? idsFromStore
+            : Array.from(
+                new Set([
+                  ...(drv.assignedZoneIds || []),
+                  ...(drv.assignedZoneId ? [drv.assignedZoneId] : []),
+                ])
+              );
+        const matchedZones = fallbackIds
+          .map((id) => zonesById.get(id))
+          .filter((z): z is ZoneRecord => Boolean(z));
+        return {
+          ...drv,
+          assignedZoneId: matchedZones[0]?.id,
+          assignedZone: matchedZones[0] || null,
+          assignedZoneIds: matchedZones.map((z) => z.id),
+          assignedZones: matchedZones,
+        };
+      });
       setVehicles(v);
       setChargers(c);
       setBatteries(b);
       setAssignments(a);
-      setDrivers(d);
+      setDrivers(hydratedDrivers);
+      setZones(zList);
+      setZoneAssignments(zAssign);
+      setZoneAlerts(zAlerts);
       setDepositSettings(dep);
       setSubscriptionPlans(plans);
       setTermsSettings(terms);
       setDriverRequests(reqs);
+      setAppRelease(
+        (await api.getAppRelease().catch(() => null)) || {
+          versionName: '1.0.0',
+          versionCode: 1,
+          apkUrl: '',
+          releaseNotes: '',
+          mandatory: true,
+        }
+      );
     } catch (err) {
       if (err instanceof SupabaseSchemaMissingError) {
         setSchemaMissing(true);
@@ -170,6 +256,24 @@ export function App() {
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      void api.getZoneAlerts().then(setZoneAlerts).catch(() => undefined);
+    }, 20000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const handleResolveZoneAlert = async (alertId: string) => {
+    await api.resolveZoneAlert(alertId);
+    setZoneAlerts((prev) =>
+      prev.map((a) =>
+        a.id === alertId
+          ? { ...a, status: 'Resolved', resolvedAt: new Date().toISOString() }
+          : a
+      )
+    );
+  };
 
   type SidebarItem = {
     key: SidebarSection;
@@ -207,6 +311,25 @@ export function App() {
       detail: string;
       targetSection: SidebarSection;
     }> = [];
+    for (const za of zoneAlerts) {
+      if (za.status === 'Active') {
+        const dtLabel = za.triggeredAt
+          ? new Date(za.triggeredAt).toLocaleString('en-IN', {
+              day: '2-digit',
+              month: 'short',
+              year: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit',
+            })
+          : '';
+        items.push({
+          id: `za-${za.id}`,
+          title: `Zone Out Alert — ${za.driverName}`,
+          detail: `${za.zoneNames.join(', ') || 'Outside Zone'} • ${dtLabel}`,
+          targetSection: 'zones',
+        });
+      }
+    }
     for (const d of drivers) {
       if ((d.depositStatus || 'Pending') === 'Pending') {
         items.push({
@@ -261,11 +384,13 @@ export function App() {
               ? 'Asset Management • Chargers'
               : section === 'drivers'
                 ? 'Driver Management'
-                : section === 'requests'
-                  ? 'Service & Leave Requests'
-                  : section === 'terms'
-                    ? 'Terms & Conditions'
-                    : 'Settings';
+                : section === 'zones'
+                  ? 'Zone Management'
+                  : section === 'requests'
+                    ? 'Service & Leave Requests'
+                    : section === 'terms'
+                      ? 'Terms & Conditions'
+                      : 'Settings';
 
   const navigateSidebar = (target: SidebarSection) => {
     if (target === 'vehicles' || target === 'batteries' || target === 'chargers') {
@@ -428,6 +553,15 @@ export function App() {
               key: 'drivers',
               label: 'Driver Management',
               icon: <Users className="w-4 h-4" />,
+            },
+            isCollapsed
+          )}
+
+          {renderNavButton(
+            {
+              key: 'zones',
+              label: 'Zones',
+              icon: <MapPin className="w-4 h-4" />,
             },
             isCollapsed
           )}
@@ -636,6 +770,68 @@ export function App() {
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
+          {zoneAlerts.some((a) => a.status === 'Active') && (
+            <div className="mb-5 rounded-2xl border border-red-200 bg-red-50 px-4 py-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <span className="text-xs sm:text-sm font-extrabold text-red-800 flex items-center gap-2">
+                  <MapPin className="w-4 h-4 text-red-600" />
+                  Driver Zone-Out Alert ({zoneAlerts.filter((a) => a.status === 'Active').length} Active)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => navigateSidebar('zones')}
+                  className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold"
+                >
+                  Open Zones &amp; Alerts
+                </button>
+              </div>
+              <div className="space-y-1.5">
+                {zoneAlerts
+                  .filter((a) => a.status === 'Active')
+                  .slice(0, 3)
+                  .map((a) => (
+                    <div
+                      key={a.id}
+                      className="rounded-xl bg-white/90 border border-red-100 px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                    >
+                      <div>
+                        <span className="font-bold text-slate-950">
+                          {a.driverName}
+                        </span>
+                        {a.slickDriverId ? (
+                          <span className="ml-1.5 font-mono text-[11px] text-slate-500">
+                            ({a.slickDriverId})
+                          </span>
+                        ) : null}
+                        {a.vehicleRegNo ? (
+                          <span className="ml-1.5 font-semibold text-slate-700">
+                            • {a.vehicleRegNo}
+                          </span>
+                        ) : null}
+                        <span className="text-red-700 font-medium block sm:inline sm:ml-2">
+                          crossed outside {a.zoneNames.join(', ') || 'assigned zone'} on{' '}
+                          {new Date(a.triggeredAt).toLocaleString('en-IN', {
+                            day: '2-digit',
+                            month: 'short',
+                            year: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleResolveZoneAlert(a.id)}
+                        className="self-start sm:self-auto px-2.5 py-1 rounded-lg border border-red-200 text-red-700 hover:bg-red-100 font-semibold text-[11px] shrink-0"
+                      >
+                        Resolve
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+
           {schemaMissing && (
             <div className="mb-5 rounded-2xl border border-[#BEF264] bg-[#F7FEE7] px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
@@ -748,10 +944,24 @@ export function App() {
                   vehicles={vehicles}
                   batteries={batteries}
                   chargers={chargers}
+                  zones={zones}
+                  zoneAlerts={zoneAlerts}
+                  onResolveZoneAlert={handleResolveZoneAlert}
                   depositSettings={depositSettings}
                   subscriptionPlans={subscriptionPlans}
                   initialOnboardingOpen={openDriverOnboarding}
                   onConsumeOnboardingFlag={() => setOpenDriverOnboarding(false)}
+                  onRefresh={refreshAll}
+                />
+              )}
+
+              {section === 'zones' && (
+                <ZoneManagementView
+                  zones={zones}
+                  drivers={drivers}
+                  zoneAssignments={zoneAssignments}
+                  zoneAlerts={zoneAlerts}
+                  onResolveZoneAlert={handleResolveZoneAlert}
                   onRefresh={refreshAll}
                 />
               )}
@@ -879,6 +1089,219 @@ export function App() {
                           <Database className="w-3.5 h-3.5 text-[#3F6212]" />
                           View Supabase Schema &amp; Setup
                         </button>
+                      </div>
+                    </div>
+
+                    {/* Driver App Direct Updates & Older Version Blocker */}
+                    <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4 shadow-2xs md:col-span-2">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-9 h-9 rounded-xl bg-[#ECFCCB] text-[#3F6212] flex items-center justify-center">
+                            <Download className="w-5 h-5" />
+                          </div>
+                          <div>
+                            <h3 className="text-sm font-bold text-slate-950">
+                              Slick Driver App Updates (Direct In-App Push)
+                            </h3>
+                            <p className="text-xs text-slate-500">
+                              Publish a new APK version so older installed apps show a full-screen white update blocker (&ldquo;Your new version is available. Please download it&rdquo;) and update in-place without uninstalling.
+                            </p>
+                          </div>
+                        </div>
+                        {appRelease.apkUrl ? (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#DCFCE7] text-[#15803D] text-xs font-bold shrink-0">
+                            Published: v{appRelease.versionName} (Build {appRelease.versionCode})
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 text-xs font-bold shrink-0">
+                            No Update Published
+                          </span>
+                        )}
+                      </div>
+
+                      {releaseNotice && (
+                        <div className="rounded-xl border border-[#BEF264] bg-[#F7FEE7] px-3.5 py-2.5 text-xs font-semibold text-[#3F6212]">
+                          {releaseNotice}
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            New Version Name
+                          </label>
+                          <input
+                            type="text"
+                            value={appRelease.versionName}
+                            onChange={(e) =>
+                              setAppRelease((prev) => ({
+                                ...prev,
+                                versionName: e.target.value,
+                              }))
+                            }
+                            placeholder="e.g. 1.0.1"
+                            className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-900 focus:outline-none focus:border-slate-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            New Version Code (Integer &gt; old build)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            value={appRelease.versionCode}
+                            onChange={(e) =>
+                              setAppRelease((prev) => ({
+                                ...prev,
+                                versionCode: Math.max(1, Number(e.target.value || 1)),
+                              }))
+                            }
+                            placeholder="e.g. 2"
+                            className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-900 focus:outline-none focus:border-slate-900"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="text-xs space-y-1.5">
+                        <label className="block font-semibold text-slate-700">
+                          Direct APK Download URL (GitHub Release / Cloud HTTPS or Upload Below)
+                        </label>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            type="url"
+                            value={appRelease.apkUrl}
+                            onChange={(e) =>
+                              setAppRelease((prev) => ({
+                                ...prev,
+                                apkUrl: e.target.value,
+                              }))
+                            }
+                            placeholder="https://github.com/.../releases/download/v1.0.1/Slick-Driver.apk"
+                            className="flex-1 rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-900 focus:outline-none focus:border-slate-900"
+                          />
+                          <label className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:border-slate-900 text-xs font-bold text-slate-800 cursor-pointer shrink-0">
+                            <Upload className="w-3.5 h-3.5" />
+                            <span>{apkUploading ? 'Uploading APK...' : 'Upload .apk'}</span>
+                            <input
+                              type="file"
+                              accept=".apk,application/vnd.android.package-archive"
+                              className="hidden"
+                              disabled={apkUploading}
+                              onChange={async (e) => {
+                                const file = e.target.files?.[0];
+                                if (!file) return;
+                                setApkUploading(true);
+                                setReleaseNotice(null);
+                                try {
+                                  const uploaded = await api.uploadAppReleaseApk(file);
+                                  setAppRelease((prev) => ({
+                                    ...prev,
+                                    apkUrl: uploaded.downloadUrl,
+                                  }));
+                                  setReleaseNotice(
+                                    `Uploaded ${uploaded.fileName}. Click "Publish Update" below to activate it for drivers.`
+                                  );
+                                } catch (err) {
+                                  setReleaseNotice(
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Failed to upload APK file.'
+                                  );
+                                } finally {
+                                  setApkUploading(false);
+                                  e.target.value = '';
+                                }
+                              }}
+                            />
+                          </label>
+                        </div>
+                      </div>
+
+                      <div className="text-xs">
+                        <label className="block font-semibold text-slate-700 mb-1">
+                          Release Notes / Message Shown to Drivers
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={appRelease.releaseNotes || ''}
+                          onChange={(e) =>
+                            setAppRelease((prev) => ({
+                              ...prev,
+                              releaseNotes: e.target.value,
+                            }))
+                          }
+                          placeholder="e.g. New features & performance improvements. Please download and update."
+                          className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-900 focus:outline-none focus:border-slate-900"
+                        />
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                        <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={appRelease.mandatory !== false}
+                            onChange={(e) =>
+                              setAppRelease((prev) => ({
+                                ...prev,
+                                mandatory: e.target.checked,
+                              }))
+                            }
+                            className="w-4 h-4 accent-[#65A30D]"
+                          />
+                          <span>
+                            Block older app versions until updated (Full-screen white prompt)
+                          </span>
+                        </label>
+
+                        <div className="flex items-center gap-2">
+                          {appRelease.apkUrl && (
+                            <button
+                              type="button"
+                              disabled={releaseBusy}
+                              onClick={async () => {
+                                setReleaseBusy(true);
+                                setReleaseNotice(null);
+                                try {
+                                  const cleared = await api.publishAppRelease({
+                                    versionName: '1.0.0',
+                                    versionCode: 1,
+                                    apkUrl: '',
+                                    releaseNotes: '',
+                                    mandatory: true,
+                                  });
+                                  setAppRelease(cleared);
+                                  setReleaseNotice('Cleared published update blocker.');
+                                } finally {
+                                  setReleaseBusy(false);
+                                }
+                              }}
+                              className="px-3.5 py-2 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 text-xs font-semibold"
+                            >
+                              Unblock / Clear
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={releaseBusy || !appRelease.apkUrl.trim()}
+                            onClick={async () => {
+                              setReleaseBusy(true);
+                              setReleaseNotice(null);
+                              try {
+                                const saved = await api.publishAppRelease(appRelease);
+                                setAppRelease(saved);
+                                setReleaseNotice(
+                                  `Published v${saved.versionName} (Build ${saved.versionCode}). Older apps will now prompt drivers to download directly.`
+                                );
+                              } finally {
+                                setReleaseBusy(false);
+                              }
+                            }}
+                            className="px-4 py-2.5 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold disabled:opacity-45"
+                          >
+                            {releaseBusy ? 'Publishing...' : 'Publish Update'}
+                          </button>
+                        </div>
                       </div>
                     </div>
 
