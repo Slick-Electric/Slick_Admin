@@ -1,12 +1,16 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Calendar,
   CheckCircle2,
   Clock,
+  Mic,
   RefreshCw,
   Search,
   Trash2,
+  UserCheck,
   Wrench,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -51,6 +55,13 @@ function getLeaveDaysCount(fromDate?: string, toDate?: string): number | null {
   return diff > 0 ? diff : 1;
 }
 
+function formatDuration(sec?: number): string {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
 export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> = ({
   requests,
   onRefresh,
@@ -60,6 +71,18 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
   const [search, setSearch] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [remarkDrafts, setRemarkDrafts] = useState<Record<string, string>>({});
+  const [scheduleDrafts, setScheduleDrafts] = useState<
+    Record<
+      string,
+      {
+        scheduledDate: string;
+        scheduledTime: string;
+        assignedAgentName: string;
+        assignedAgentPhone: string;
+      }
+    >
+  >({});
+  const [previewPhoto, setPreviewPhoto] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DriverRequestRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -72,12 +95,20 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
     () => requests.filter((r) => r.kind === 'service' && r.status === 'Pending').length,
     [requests]
   );
+  const pendingIssueCount = useMemo(
+    () => requests.filter((r) => r.kind === 'issue' && r.status === 'Pending').length,
+    [requests]
+  );
   const totalLeaveCount = useMemo(
     () => requests.filter((r) => r.kind === 'leave').length,
     [requests]
   );
   const totalServiceCount = useMemo(
     () => requests.filter((r) => r.kind === 'service').length,
+    [requests]
+  );
+  const totalIssueCount = useMemo(
+    () => requests.filter((r) => r.kind === 'issue').length,
     [requests]
   );
 
@@ -98,6 +129,14 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
     });
   }, [requests, kindTab, statusFilter, search]);
 
+  const getScheduleDraft = (item: DriverRequestRecord) =>
+    scheduleDrafts[item.id] || {
+      scheduledDate: item.scheduledDate || '',
+      scheduledTime: item.scheduledTime || '',
+      assignedAgentName: item.assignedAgentName || '',
+      assignedAgentPhone: item.assignedAgentPhone || '',
+    };
+
   const handleStatusUpdate = async (
     reqItem: DriverRequestRecord,
     nextStatus: DriverRequestStatus
@@ -109,9 +148,23 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
         remarkDrafts[reqItem.id] !== undefined
           ? remarkDrafts[reqItem.id]
           : reqItem.adminNote;
+      const sched = getScheduleDraft(reqItem);
+      if (nextStatus === 'Scheduled' && (!sched.scheduledDate || !sched.scheduledTime.trim())) {
+        setActionError('Please enter both Service Date and Visit Time before scheduling.');
+        setBusyId(null);
+        return;
+      }
       await api.updateDriverRequest(reqItem.id, {
         status: nextStatus,
         adminNote: note,
+        ...(reqItem.kind === 'issue' || nextStatus === 'Scheduled'
+          ? {
+              scheduledDate: sched.scheduledDate || undefined,
+              scheduledTime: sched.scheduledTime.trim() || undefined,
+              assignedAgentName: sched.assignedAgentName.trim() || undefined,
+              assignedAgentPhone: sched.assignedAgentPhone.trim() || undefined,
+            }
+          : {}),
       });
       await onRefresh();
     } catch (err) {
@@ -141,13 +194,14 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
 
   return (
     <div className="space-y-6">
+      {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-950">
-            Service &amp; Leave Requests
+            Issues, Service &amp; Leave Requests
           </h1>
           <p className="text-sm text-slate-500 mt-0.5">
-            Review driver vehicle service tickets and approve or reject driver leave requests.
+            Review driver issue tickets (photo &amp; voice note), schedule service visits with agents, and manage leave requests.
           </p>
         </div>
         <button
@@ -168,7 +222,20 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
             {requests.length}
           </p>
           <p className="text-xs text-slate-500 mt-1">
-            {pendingLeaveCount + pendingServiceCount} pending action
+            {pendingLeaveCount + pendingServiceCount + pendingIssueCount} pending action
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-500">Issue Tickets</span>
+            <AlertTriangle className="w-4 h-4 text-amber-600" />
+          </div>
+          <p className="text-2xl font-extrabold text-slate-950 mt-2">
+            {totalIssueCount}
+          </p>
+          <p className="text-xs text-amber-700 font-semibold mt-1">
+            {pendingIssueCount} pending review
           </p>
         </div>
 
@@ -197,21 +264,6 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
             {pendingServiceCount} pending review
           </p>
         </div>
-
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-500">Approved / Completed</span>
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-          </div>
-          <p className="text-2xl font-extrabold text-slate-950 mt-2">
-            {
-              requests.filter(
-                (r) => r.status === 'Approved' || r.status === 'Completed'
-              ).length
-            }
-          </p>
-          <p className="text-xs text-slate-500 mt-1">Synced live to driver app</p>
-        </div>
       </div>
 
       {/* Tabs + Filters */}
@@ -228,6 +280,18 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
               }`}
             >
               All ({requests.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setKindTab('issue')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors ${
+                kindTab === 'issue'
+                  ? 'bg-[#C8F23A] text-slate-950'
+                  : 'text-slate-600 hover:text-slate-950'
+              }`}
+            >
+              <AlertTriangle className="w-3.5 h-3.5" />
+              Issue Tickets ({totalIssueCount})
             </button>
             <button
               type="button"
@@ -274,8 +338,9 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
             >
               <option value="ALL">All Statuses</option>
               <option value="Pending">Pending</option>
-              <option value="In Progress">In Progress</option>
               <option value="Approved">Approved</option>
+              <option value="Scheduled">Scheduled</option>
+              <option value="In Progress">In Progress</option>
               <option value="Completed">Completed</option>
               <option value="Rejected">Rejected</option>
             </Select>
@@ -306,6 +371,7 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
                 remarkDrafts[item.id] !== undefined
                   ? remarkDrafts[item.id]
                   : item.adminNote || '';
+              const sched = getScheduleDraft(item);
 
               return (
                 <div
@@ -319,15 +385,23 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
                           className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
                             item.kind === 'leave'
                               ? 'bg-purple-50 text-purple-700 border border-purple-200'
-                              : 'bg-sky-50 text-sky-700 border border-sky-200'
+                              : item.kind === 'issue'
+                                ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                : 'bg-sky-50 text-sky-700 border border-sky-200'
                           }`}
                         >
                           {item.kind === 'leave' ? (
                             <Calendar className="w-3 h-3" />
+                          ) : item.kind === 'issue' ? (
+                            <AlertTriangle className="w-3 h-3" />
                           ) : (
                             <Wrench className="w-3 h-3" />
                           )}
-                          {item.kind === 'leave' ? 'Leave Request' : 'Service Request'}
+                          {item.kind === 'leave'
+                            ? 'Leave Request'
+                            : item.kind === 'issue'
+                              ? 'Issue Ticket'
+                              : 'Service Request'}
                         </span>
                         <StatusBadge status={item.status} />
                         {item.slickDriverId && (
@@ -376,10 +450,122 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
                           {item.details}
                         </p>
                       )}
+
+                      {item.issuePhotoUrl && (
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewPhoto(item.issuePhotoUrl || null)}
+                            className="group relative overflow-hidden rounded-xl border border-slate-200 bg-white"
+                          >
+                            <img
+                              src={item.issuePhotoUrl}
+                              alt={item.title}
+                              className="h-32 w-48 object-cover transition-transform group-hover:scale-105"
+                            />
+                            <span className="absolute bottom-1.5 right-1.5 rounded-md bg-slate-900/75 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                              View Photo
+                            </span>
+                          </button>
+                        </div>
+                      )}
+
+                      {item.voiceNoteUrl && (
+                        <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 space-y-1.5 max-w-md">
+                          <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700">
+                            <Mic className="w-3.5 h-3.5 text-[#4D7C0F]" />
+                            Voice Note
+                            {item.voiceDurationSec
+                              ? ` • ${formatDuration(item.voiceDurationSec)}`
+                              : ''}
+                          </div>
+                          <audio
+                            controls
+                            preload="metadata"
+                            src={item.voiceNoteUrl}
+                            className="w-full h-9"
+                          />
+                        </div>
+                      )}
+
+                      {(item.scheduledDate || item.scheduledTime || item.assignedAgentName) && (
+                        <div className="inline-flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                          <span className="inline-flex items-center gap-1 font-bold">
+                            <UserCheck className="w-3.5 h-3.5 text-emerald-700" />
+                            Service Scheduled:
+                          </span>
+                          {(item.scheduledDate || item.scheduledTime) && (
+                            <span className="font-semibold">
+                              {formatYmd(item.scheduledDate)}
+                              {item.scheduledTime ? ` • ${item.scheduledTime}` : ''}
+                            </span>
+                          )}
+                          {item.assignedAgentName && (
+                            <span className="font-semibold">
+                              Agent: {item.assignedAgentName}
+                              {item.assignedAgentPhone ? ` (${item.assignedAgentPhone})` : ''}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
 
-                    {/* Admin Remark + Action Controls */}
-                    <div className="w-full lg:w-[340px] shrink-0 space-y-2.5">
+                    {/* Admin Remark + Schedule Controls + Action Buttons */}
+                    <div className="w-full lg:w-[380px] shrink-0 space-y-2.5">
+                      {item.kind === 'issue' && (
+                        <div className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-2">
+                          <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                            Schedule Service &amp; Assign Agent
+                          </p>
+                          <div className="grid grid-cols-2 gap-2">
+                            <Input
+                              type="date"
+                              value={sched.scheduledDate}
+                              onChange={(e) =>
+                                setScheduleDrafts((prev) => ({
+                                  ...prev,
+                                  [item.id]: { ...sched, scheduledDate: e.target.value },
+                                }))
+                              }
+                              className="text-xs"
+                            />
+                            <Input
+                              value={sched.scheduledTime}
+                              onChange={(e) =>
+                                setScheduleDrafts((prev) => ({
+                                  ...prev,
+                                  [item.id]: { ...sched, scheduledTime: e.target.value },
+                                }))
+                              }
+                              placeholder="Time (e.g. 10:30 AM)"
+                              className="text-xs"
+                            />
+                            <Input
+                              value={sched.assignedAgentName}
+                              onChange={(e) =>
+                                setScheduleDrafts((prev) => ({
+                                  ...prev,
+                                  [item.id]: { ...sched, assignedAgentName: e.target.value },
+                                }))
+                              }
+                              placeholder="Agent name"
+                              className="text-xs"
+                            />
+                            <Input
+                              value={sched.assignedAgentPhone}
+                              onChange={(e) =>
+                                setScheduleDrafts((prev) => ({
+                                  ...prev,
+                                  [item.id]: { ...sched, assignedAgentPhone: e.target.value },
+                                }))
+                              }
+                              placeholder="Agent phone"
+                              className="text-xs"
+                            />
+                          </div>
+                        </div>
+                      )}
+
                       <Input
                         value={draftNote}
                         onChange={(e) =>
@@ -411,6 +597,43 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
                               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-red-200 bg-white hover:bg-red-50 text-red-700 text-xs font-bold disabled:opacity-45"
                             >
                               <XCircle className="w-3.5 h-3.5" />
+                              Reject
+                            </button>
+                          </>
+                        ) : item.kind === 'issue' ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isBusy || item.status === 'Approved'}
+                              onClick={() => void handleStatusUpdate(item, 'Approved')}
+                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold disabled:opacity-45"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleStatusUpdate(item, 'Scheduled')}
+                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold disabled:opacity-45"
+                            >
+                              <Calendar className="w-3.5 h-3.5" />
+                              Schedule Service
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy || item.status === 'Completed'}
+                              onClick={() => void handleStatusUpdate(item, 'Completed')}
+                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold disabled:opacity-45"
+                            >
+                              Mark Done
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy || item.status === 'Rejected'}
+                              onClick={() => void handleStatusUpdate(item, 'Rejected')}
+                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-red-200 bg-white hover:bg-red-50 text-red-700 text-xs font-bold disabled:opacity-45"
+                            >
                               Reject
                             </button>
                           </>
@@ -477,6 +700,31 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
         onConfirm={() => void handleDelete()}
         onCancel={() => setDeleteTarget(null)}
       />
+
+      {previewPhoto && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
+          onClick={() => setPreviewPhoto(null)}
+        >
+          <div
+            className="relative max-w-3xl max-h-[85vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => setPreviewPhoto(null)}
+              className="absolute -top-3 -right-3 rounded-full bg-white p-1.5 text-slate-900 shadow-lg hover:bg-slate-100"
+            >
+              <X className="w-4 h-4" />
+            </button>
+            <img
+              src={previewPhoto}
+              alt="Issue attachment"
+              className="max-h-[82vh] w-auto rounded-2xl object-contain"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

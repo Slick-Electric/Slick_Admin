@@ -45,7 +45,7 @@ export interface Vehicle {
   variant?: string;
   manufacturingYear: number;
   colour?: string;
-  fuelType: string; // Default: Petrol
+  fuelType: string; // Default: Battery
   engineCapacityCc?: number;
   isGpsInstalled: boolean;
   gps?: VehicleGpsInfo;
@@ -351,6 +351,14 @@ export interface Driver {
   updatedAt: string;
 }
 
+export type DriverUpdatePayload = Partial<
+  Omit<Driver, 'assignedVehicleId' | 'assignedBatteryId' | 'assignedChargerId'>
+> & {
+  assignedVehicleId?: string | null;
+  assignedBatteryId?: string | null;
+  assignedChargerId?: string | null;
+};
+
 export interface ZonePinArea {
   pinCode: string;
   city: string;
@@ -423,11 +431,12 @@ export interface SyncedDriverPayload {
   updatedAt?: string;
 }
 
-export type DriverRequestKind = 'service' | 'leave';
+export type DriverRequestKind = 'service' | 'leave' | 'issue';
 export type DriverRequestStatus =
   | 'Pending'
-  | 'In Progress'
   | 'Approved'
+  | 'Scheduled'
+  | 'In Progress'
   | 'Completed'
   | 'Rejected';
 
@@ -444,6 +453,15 @@ export interface DriverRequestRecord {
   details?: string;
   fromDate?: string;
   toDate?: string;
+  issuePhotoUrl?: string;
+  issuePhotoPath?: string;
+  voiceNoteUrl?: string;
+  voiceNotePath?: string;
+  voiceDurationSec?: number;
+  scheduledDate?: string;
+  scheduledTime?: string;
+  assignedAgentName?: string;
+  assignedAgentPhone?: string;
   status: DriverRequestStatus;
   adminNote?: string;
   reviewedAt?: string;

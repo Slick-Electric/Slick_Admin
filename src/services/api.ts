@@ -8,6 +8,7 @@ import type {
   DriverRequestRecord,
   DriverRequestStatus,
   DriverSubscription,
+  DriverUpdatePayload,
   MediaRecord,
   SubscriptionPlan,
   SyncedDriverPayload,
@@ -29,6 +30,7 @@ import {
   sbDeleteBattery,
   sbDeleteCharger,
   sbDeleteDriver,
+  sbDeleteDriverRequest,
   sbDeleteMedia,
   sbDeleteSubscriptionPlan,
   sbDeleteVehicle,
@@ -36,6 +38,7 @@ import {
   sbGetBatteries,
   sbGetChargers,
   sbGetDepositSettings,
+  sbGetDriverRequests,
   sbGetDrivers,
   sbGetSubscriptionPlans,
   sbGetSyncedDrivers,
@@ -46,6 +49,7 @@ import {
   sbUpdateCharger,
   sbUpdateDepositSettings,
   sbUpdateDriver,
+  sbUpdateDriverRequest,
   sbUpdateTermsSettings,
   sbUpdateDriverDeposit,
   sbUpdateDriverSubscriptionPayment,
@@ -338,7 +342,7 @@ export const api = {
     useSb()
       ? sbCreateDriver(payload)
       : request<Driver>('/api/drivers', { method: 'POST', body: JSON.stringify(payload) }),
-  updateDriver: (id: string, payload: Partial<Driver>) =>
+  updateDriver: (id: string, payload: DriverUpdatePayload) =>
     useSb()
       ? sbUpdateDriver(id, payload)
       : request<Driver>(`/api/drivers/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
@@ -412,6 +416,31 @@ export const api = {
       '/api/payments/razorpay/reconcile-deposits',
       { method: 'POST' }
     ),
+  sendKycApprovedEmails: (
+    driverId: string,
+    payload: {
+      driverName: string;
+      driverEmail: string;
+      driverPhone: string;
+      slickDriverId?: string;
+      applicationId?: string;
+      depositStatus?: string;
+      depositAmountInr?: number;
+    }
+  ) =>
+    request<{
+      ok: boolean;
+      welcomeSent: boolean;
+      depositEmailSent: boolean;
+      paymentLinkId?: string;
+      shortUrl?: string;
+      amountInr?: number;
+      warnings?: string[];
+      message: string;
+    }>(`/api/drivers/${driverId}/kyc-approved-emails`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   // Billing Management: Subscription Plans & Driver Subscriptions
   getSubscriptionPlans: () =>
@@ -480,19 +509,32 @@ export const api = {
           body: JSON.stringify(payload),
         }),
   getDriverRequests: () =>
-    request<DriverRequestRecord[]>('/api/driver-requests'),
+    useSb()
+      ? sbGetDriverRequests()
+      : request<DriverRequestRecord[]>('/api/driver-requests'),
   updateDriverRequest: (
     id: string,
-    payload: { status: DriverRequestStatus; adminNote?: string }
+    payload: {
+      status: DriverRequestStatus;
+      adminNote?: string;
+      scheduledDate?: string;
+      scheduledTime?: string;
+      assignedAgentName?: string;
+      assignedAgentPhone?: string;
+    }
   ) =>
-    request<DriverRequestRecord>(`/api/driver-requests/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+    useSb()
+      ? sbUpdateDriverRequest(id, payload)
+      : request<DriverRequestRecord>(`/api/driver-requests/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        }),
   deleteDriverRequest: (id: string) =>
-    request<{ ok: boolean }>(`/api/driver-requests/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+    useSb()
+      ? sbDeleteDriverRequest(id)
+      : request<{ ok: boolean }>(`/api/driver-requests/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }),
   lookupZonePinArea: (pin: string) =>
     request<ZonePinArea>(`/api/zones/lookup-pin/${encodeURIComponent(pin)}`),
   getZonesStore: () =>

@@ -1016,7 +1016,7 @@ app.post('/api/vehicles', (req, res) => {
     variant: body.variant || '',
     manufacturingYear: Number(body.manufacturingYear),
     colour: body.colour || '',
-    fuelType: body.fuelType || 'Petrol',
+    fuelType: body.fuelType || 'Battery',
     engineCapacityCc: body.engineCapacityCc ? Number(body.engineCapacityCc) : undefined,
     isGpsInstalled: Boolean(body.isGpsInstalled),
     gps: body.isGpsInstalled ? body.gps : undefined,
@@ -2141,9 +2141,16 @@ app.get('/api/driver-requests', async (req, res) => {
 app.post('/api/driver-requests', async (req, res) => {
   const db = readDb();
   const body = req.body || {};
-  const kind = body.kind === 'leave' ? 'leave' : body.kind === 'service' ? 'service' : '';
+  const kind =
+    body.kind === 'leave'
+      ? 'leave'
+      : body.kind === 'service'
+        ? 'service'
+        : body.kind === 'issue'
+          ? 'issue'
+          : '';
   if (!kind) {
-    return res.status(400).json({ error: 'kind must be "service" or "leave".' });
+    return res.status(400).json({ error: 'kind must be "service", "leave", or "issue".' });
   }
   const title = String(body.title || '').trim();
   if (!title) {
@@ -2154,8 +2161,9 @@ app.post('/api/driver-requests', async (req, res) => {
     ? (db.drivers || []).find((d) => normalizePhone(d.mobileNumber) === cleanPhone)
     : null;
   const ts = nowIso();
+  const idPrefix = kind === 'leave' ? 'lve' : kind === 'issue' ? 'iss' : 'svc';
   const record = {
-    id: String(body.id || `${kind === 'leave' ? 'lve' : 'svc'}-${crypto.randomUUID()}`),
+    id: String(body.id || `${idPrefix}-${crypto.randomUUID()}`),
     kind,
     driverId: String(body.driverId || matchedDriver?.id || '').trim() || undefined,
     slickDriverId: String(body.slickDriverId || matchedDriver?.slickDriverId || '').trim() || undefined,
@@ -2170,6 +2178,12 @@ app.post('/api/driver-requests', async (req, res) => {
     details: String(body.details || '').trim() || undefined,
     fromDate: kind === 'leave' ? String(body.fromDate || '').trim() || undefined : undefined,
     toDate: kind === 'leave' ? String(body.toDate || body.fromDate || '').trim() || undefined : undefined,
+    issuePhotoUrl: body.issuePhotoUrl ? String(body.issuePhotoUrl) : undefined,
+    issuePhotoPath: body.issuePhotoPath ? String(body.issuePhotoPath) : undefined,
+    voiceNoteUrl: body.voiceNoteUrl ? String(body.voiceNoteUrl) : undefined,
+    voiceNotePath: body.voiceNotePath ? String(body.voiceNotePath) : undefined,
+    voiceDurationSec:
+      body.voiceDurationSec !== undefined ? Number(body.voiceDurationSec) || undefined : undefined,
     status: 'Pending',
     adminNote: undefined,
     createdAt: String(body.createdAt || ts),
@@ -2185,7 +2199,7 @@ app.patch('/api/driver-requests/:id', async (req, res) => {
   const db = readDb();
   const reqId = String(req.params.id || '').trim();
   const body = req.body || {};
-  const allowed = ['Pending', 'In Progress', 'Approved', 'Completed', 'Rejected'];
+  const allowed = ['Pending', 'Approved', 'Scheduled', 'In Progress', 'Completed', 'Rejected'];
   const status = String(body.status || '').trim();
   if (!allowed.includes(status)) {
     return res.status(400).json({ error: 'Invalid status value.' });
@@ -2200,6 +2214,22 @@ app.patch('/api/driver-requests/:id', async (req, res) => {
     ...current[idx],
     status,
     adminNote: body.adminNote !== undefined ? String(body.adminNote || '').trim() || undefined : current[idx].adminNote,
+    scheduledDate:
+      body.scheduledDate !== undefined
+        ? String(body.scheduledDate || '').trim() || undefined
+        : current[idx].scheduledDate,
+    scheduledTime:
+      body.scheduledTime !== undefined
+        ? String(body.scheduledTime || '').trim() || undefined
+        : current[idx].scheduledTime,
+    assignedAgentName:
+      body.assignedAgentName !== undefined
+        ? String(body.assignedAgentName || '').trim() || undefined
+        : current[idx].assignedAgentName,
+    assignedAgentPhone:
+      body.assignedAgentPhone !== undefined
+        ? String(body.assignedAgentPhone || '').trim() || undefined
+        : current[idx].assignedAgentPhone,
     reviewedAt: ts,
     updatedAt: ts,
   };
@@ -3022,6 +3052,7 @@ async function markDriverSubscriptionPaidEverywhere({
   mobileNumber,
   paymentMethod = 'Razorpay',
   transactionRef = '',
+  targetSubscription = null,
 }) {
   const db = readDb();
   const phoneKey = normalizePhone(mobileNumber || '');
@@ -3045,10 +3076,13 @@ async function markDriverSubscriptionPaidEverywhere({
     }
   }
 
-  if (!existing) return null;
+  const baseSub = targetSubscription && typeof targetSubscription === 'object'
+    ? targetSubscription
+    : existing;
+  if (!baseSub) return null;
 
   const updated = {
-    ...existing,
+    ...baseSub,
     paymentStatus: 'Paid',
     paymentMethod,
     transactionRef: String(transactionRef || ''),
@@ -3260,6 +3294,7 @@ app.post('/api/drivers/:id/subscription/razorpay-link', async (req, res) => {
       driverName,
       planName,
       amountInr,
+      targetSubscription: body.targetSubscription || null,
       shortUrl,
       status: rzpJson.status || 'created',
       createdAt: nowIso(),
@@ -3317,6 +3352,7 @@ app.get('/api/drivers/:id/subscription/razorpay-callback', async (req, res) => {
     mobileNumber: mobileNumber || meta.mobileNumber || '',
     paymentMethod: 'Razorpay',
     transactionRef: String(paymentId),
+    targetSubscription: meta.targetSubscription || null,
   });
 
   res.send(`
@@ -3381,6 +3417,7 @@ app.post('/api/drivers/:id/subscription/razorpay-status', async (req, res) => {
         mobileNumber: mobileNumber || meta.mobileNumber || '',
         paymentMethod: 'Razorpay',
         transactionRef: paymentId || paymentLinkId,
+        targetSubscription: meta.targetSubscription || req.body?.targetSubscription || null,
       });
       return res.json({ paid: true, status: 'paid', paymentId, subscription });
     }
@@ -3396,12 +3433,160 @@ app.post('/api/drivers/:id/subscription/razorpay-status', async (req, res) => {
 // ============================================================================
 // RAZORPAY PAYMENT LINKS + EMAIL NOTIFICATION + LIVE CALLBACK SYNC
 // ============================================================================
+async function createAndEmailDepositPaymentLink({
+  baseApiUrl,
+  driverId,
+  driverEmail,
+  driverName,
+  driverPhone,
+  amountInr,
+}) {
+  const { keyId, keySecret } = getRazorpayConfig();
+  if (!keyId || !keySecret) {
+    throw new Error('Razorpay live keys are not configured on the server.');
+  }
+
+  const rawPhone = normalizePhone(driverPhone || '');
+  const referenceId = `slk_${driverId.replace(/[^a-zA-Z0-9]/g, '').slice(-12)}_${Date.now()}`.slice(0, 40);
+  const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`;
+
+  const rzpRes = await fetch('https://api.razorpay.com/v1/payment_links', {
+    method: 'POST',
+    headers: {
+      Authorization: authHeader,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      amount: Math.round(amountInr * 100),
+      currency: 'INR',
+      accept_partial: false,
+      reference_id: referenceId,
+      description: `Slick Electric Security Deposit — ${driverName}`,
+      customer: {
+        name: driverName,
+        email: driverEmail,
+        ...(rawPhone.length === 10 ? { contact: `+91${rawPhone}` } : {}),
+      },
+      notify: { sms: false, email: false },
+      reminder_enable: true,
+      notes: {
+        driver_id: driverId,
+        amount_inr: String(amountInr),
+      },
+      callback_url: `${baseApiUrl}/api/payments/razorpay/callback?driverId=${encodeURIComponent(driverId)}`,
+      callback_method: 'get',
+    }),
+  });
+
+  const rzpJson = await rzpRes.json();
+  if (!rzpRes.ok || !rzpJson.short_url) {
+    throw new Error(rzpJson?.error?.description || 'Razorpay failed to generate payment link.');
+  }
+
+  const paymentLinkId = rzpJson.id;
+  const shortUrl = rzpJson.short_url;
+
+  const linksMap = readPaymentLinks();
+  linksMap[paymentLinkId] = {
+    driverId,
+    driverEmail,
+    driverName,
+    amountInr,
+    shortUrl,
+    status: rzpJson.status || 'created',
+    createdAt: nowIso(),
+  };
+  writePaymentLinks(linksMap);
+
+  const db = readDb();
+  const localDrv = db.drivers.find((d) => d.id === driverId);
+  if (localDrv) {
+    localDrv.razorpayPaymentLinkId = paymentLinkId;
+    localDrv.razorpayPaymentLinkUrl = shortUrl;
+    localDrv.depositAmountInr = amountInr;
+    writeDb(db);
+  }
+
+  const logoPath = path.join(__dirname, 'assets', 'slick-logo.png');
+  const hasLogo = fs.existsSync(logoPath);
+  const formattedAmt = amountInr.toLocaleString('en-IN');
+
+  const html = `
+    <div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;padding:28px;background:#ffffff;border:1px solid #e2e8f0;border-radius:20px;">
+      <div style="margin-bottom:20px;">
+        ${
+          hasLogo
+            ? '<img src="cid:slick-logo" alt="Slick Electric" style="height:40px;width:auto;display:block;" />'
+            : '<div style="display:inline-block;background:#C8F23A;color:#0f172a;font-weight:800;padding:6px 12px;border-radius:8px;font-size:13px;">SLICK ELECTRIC</div>'
+        }
+      </div>
+      <div style="height:2px;background:#C8F23A;margin-bottom:20px;border-radius:2px;"></div>
+      <h2 style="margin:0 0 8px;color:#0f172a;font-size:21px;font-weight:800;">Complete Your Security Deposit</h2>
+      <p style="color:#475569;font-size:14px;line-height:1.6;margin:0 0 16px;">
+        Hi <strong>${driverName}</strong>,<br/>
+        All your KYC documents have been approved! Please complete your refundable security deposit of <strong>₹${formattedAmt}</strong> so we can assign your vehicle, battery, and charger immediately.
+      </p>
+      <div style="margin:20px 0;padding:18px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;">
+        <div style="font-size:12px;color:#64748b;text-transform:uppercase;font-weight:700;">Security Deposit Amount</div>
+        <div style="font-size:28px;font-weight:800;color:#0f172a;margin-top:4px;">₹${formattedAmt}</div>
+      </div>
+      <div style="margin:24px 0;">
+        <a href="${shortUrl}" target="_blank" style="display:inline-block;background:#C8F23A;color:#0f172a;text-decoration:none;font-weight:800;font-size:15px;padding:14px 28px;border-radius:12px;">
+          Pay Security Deposit ₹${formattedAmt} Now →
+        </a>
+      </div>
+      <p style="color:#64748b;font-size:12px;line-height:1.5;margin:16px 0 0;">
+        Or open this secure Razorpay link: <a href="${shortUrl}" style="color:#3f6212;">${shortUrl}</a>
+      </p>
+    </div>
+  `;
+
+  await sendBrandedEmail({
+    to: driverEmail,
+    subject: `Slick Electric — Pay Security Deposit ₹${formattedAmt} to Activate Account`,
+    html,
+  });
+
+  return { paymentLinkId, shortUrl, amountInr };
+}
+
+function isServerDriverKycApproved(driver) {
+  const docs = driver?.documents || {};
+  const allTypes = [
+    'aadhaar_card',
+    'pan_card',
+    'address_proof',
+    'driving_licence',
+    'profile_selfie',
+    'delivery_company_id',
+  ];
+  const required = new Set(['aadhaar_card', 'pan_card', 'address_proof', 'profile_selfie']);
+  if (driver?.hasValidDl || docs.driving_licence?.storagePath || docs.driving_licence?.url) {
+    required.add('driving_licence');
+  }
+  if (
+    driver?.currentlyWorking === 'Yes' ||
+    docs.delivery_company_id?.storagePath ||
+    docs.delivery_company_id?.url
+  ) {
+    required.add('delivery_company_id');
+  }
+  for (const dt of allTypes) {
+    const st = docs[dt]?.verificationStatus;
+    if (st && st !== 'Not Uploaded') required.add(dt);
+    if (st === 'Uploaded' || st === 'Under Verification' || st === 'Rejected') return false;
+  }
+  for (const dt of required) {
+    if (docs[dt]?.verificationStatus !== 'Verified') return false;
+  }
+  return required.size > 0;
+}
+
 app.post('/api/payments/razorpay/send-deposit-link', async (req, res) => {
   const body = req.body || {};
   const driverId = String(body.driverId || '').trim();
   const driverEmail = String(body.driverEmail || '').trim().toLowerCase();
   const driverName = String(body.driverName || 'Slick Driver').trim();
-  const rawPhone = normalizePhone(body.driverPhone || '');
 
   if (!driverId) {
     return res.status(400).json({ error: 'driverId is required' });
@@ -3416,116 +3601,17 @@ app.post('/api/payments/razorpay/send-deposit-link', async (req, res) => {
     return res.status(400).json({ error: 'Valid deposit amount (>= ₹1) is required' });
   }
 
-  const { keyId, keySecret } = getRazorpayConfig();
-  if (!keyId || !keySecret) {
-    return res.status(400).json({ error: 'Razorpay live keys are not configured on the server.' });
-  }
-
   const baseApiUrl = `${req.protocol}://${req.get('host')}`;
-  const referenceId = `slk_${driverId.replace(/[^a-zA-Z0-9]/g, '').slice(-12)}_${Date.now()}`.slice(0, 40);
-
   try {
-    const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`;
-    const rzpRes = await fetch('https://api.razorpay.com/v1/payment_links', {
-      method: 'POST',
-      headers: {
-        Authorization: authHeader,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        amount: Math.round(amountInr * 100),
-        currency: 'INR',
-        accept_partial: false,
-        reference_id: referenceId,
-        description: `Slick Electric Security Deposit — ${driverName}`,
-        customer: {
-          name: driverName,
-          email: driverEmail,
-          ...(rawPhone.length === 10 ? { contact: `+91${rawPhone}` } : {}),
-        },
-        notify: { sms: false, email: false },
-        reminder_enable: true,
-        notes: {
-          driver_id: driverId,
-          amount_inr: String(amountInr),
-        },
-        callback_url: `${baseApiUrl}/api/payments/razorpay/callback?driverId=${encodeURIComponent(driverId)}`,
-        callback_method: 'get',
-      }),
-    });
-
-    const rzpJson = await rzpRes.json();
-    if (!rzpRes.ok || !rzpJson.short_url) {
-      return res.status(502).json({
-        error: rzpJson?.error?.description || 'Razorpay failed to generate payment link.',
-      });
-    }
-
-    const paymentLinkId = rzpJson.id;
-    const shortUrl = rzpJson.short_url;
-
-    const linksMap = readPaymentLinks();
-    linksMap[paymentLinkId] = {
+    const { paymentLinkId, shortUrl } = await createAndEmailDepositPaymentLink({
+      baseApiUrl,
       driverId,
       driverEmail,
       driverName,
+      driverPhone: body.driverPhone || '',
       amountInr,
-      shortUrl,
-      status: rzpJson.status || 'created',
-      createdAt: nowIso(),
-    };
-    writePaymentLinks(linksMap);
-
-    // Save link reference on local driver record if present
-    const localDrv = db.drivers.find((d) => d.id === driverId);
-    if (localDrv) {
-      localDrv.razorpayPaymentLinkId = paymentLinkId;
-      localDrv.razorpayPaymentLinkUrl = shortUrl;
-      localDrv.depositAmountInr = amountInr;
-      writeDb(db);
-    }
-
-    // Send branded Slick Electric email via Resend / SMTP
-    const logoPath = path.join(__dirname, 'assets', 'slick-logo.png');
-    const hasLogo = fs.existsSync(logoPath);
-    const formattedAmt = amountInr.toLocaleString('en-IN');
-
-    const html = `
-      <div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;padding:28px;background:#ffffff;border:1px solid #e2e8f0;border-radius:20px;">
-        <div style="margin-bottom:20px;">
-          ${
-            hasLogo
-              ? '<img src="cid:slick-logo" alt="Slick Electric" style="height:40px;width:auto;display:block;" />'
-              : '<div style="display:inline-block;background:#C8F23A;color:#0f172a;font-weight:800;padding:6px 12px;border-radius:8px;font-size:13px;">SLICK ELECTRIC</div>'
-          }
-        </div>
-        <div style="height:2px;background:#C8F23A;margin-bottom:20px;border-radius:2px;"></div>
-        <h2 style="margin:0 0 8px;color:#0f172a;font-size:21px;font-weight:800;">Complete Your Security Deposit</h2>
-        <p style="color:#475569;font-size:14px;line-height:1.6;margin:0 0 16px;">
-          Hi <strong>${driverName}</strong>,<br/>
-          Your Slick Electric driver onboarding is approved for activation. Please complete your refundable security deposit of <strong>₹${formattedAmt}</strong> so we can assign your vehicle immediately.
-        </p>
-        <div style="margin:20px 0;padding:18px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;">
-          <div style="font-size:12px;color:#64748b;text-transform:uppercase;font-weight:700;">Security Deposit Amount</div>
-          <div style="font-size:28px;font-weight:800;color:#0f172a;margin-top:4px;">₹${formattedAmt}</div>
-        </div>
-        <div style="margin:24px 0;">
-          <a href="${shortUrl}" target="_blank" style="display:inline-block;background:#C8F23A;color:#0f172a;text-decoration:none;font-weight:800;font-size:15px;padding:14px 28px;border-radius:12px;">
-            Pay Security Deposit ₹${formattedAmt} Now →
-          </a>
-        </div>
-        <p style="color:#64748b;font-size:12px;line-height:1.5;margin:16px 0 0;">
-          Or open this secure Razorpay link: <a href="${shortUrl}" style="color:#3f6212;">${shortUrl}</a>
-        </p>
-      </div>
-    `;
-
-    await sendBrandedEmail({
-      to: driverEmail,
-      subject: `Slick Electric — Pay Security Deposit ₹${formattedAmt} to Activate Account`,
-      html,
     });
-
+    const formattedAmt = amountInr.toLocaleString('en-IN');
     return res.json({
       ok: true,
       paymentLinkId,
@@ -3538,6 +3624,159 @@ app.post('/api/payments/razorpay/send-deposit-link', async (req, res) => {
       error: err instanceof Error ? err.message : 'Failed to create or email payment link',
     });
   }
+});
+
+app.post('/api/drivers/:id/kyc-approved-emails', async (req, res) => {
+  const driverId = req.params.id;
+  const body = req.body || {};
+  const db = readDb();
+  const localDrv = db.drivers.find((d) => d.id === driverId);
+
+  const driverName = String(body.driverName || localDrv?.fullName || 'Slick Driver').trim();
+  const driverEmail = String(body.driverEmail || localDrv?.email || '').trim().toLowerCase();
+  const driverPhone = String(body.driverPhone || localDrv?.mobileNumber || '').trim();
+  const slickDriverId = String(body.slickDriverId || localDrv?.slickDriverId || '').trim();
+  const applicationId = String(body.applicationId || localDrv?.applicationId || '').trim();
+  const depositStatus = String(body.depositStatus || localDrv?.depositStatus || 'Pending').trim();
+  const depositAmountInr = Number(
+    body.depositAmountInr ?? localDrv?.depositAmountInr ?? db.depositSettings?.fixedAmountInr ?? 5000
+  );
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(driverEmail)) {
+    return res.json({
+      ok: false,
+      welcomeSent: false,
+      depositEmailSent: false,
+      message: 'Driver does not have a valid email address; approval emails were skipped.',
+    });
+  }
+
+  const depositPending = depositStatus !== 'Paid' && depositStatus !== 'Skipped';
+  const logoPath = path.join(__dirname, 'assets', 'slick-logo.png');
+  const hasLogo = fs.existsSync(logoPath);
+  const formattedAmt = depositAmountInr.toLocaleString('en-IN');
+
+  let welcomeSent = false;
+  let depositEmailSent = false;
+  let shortUrl = '';
+  let paymentLinkId = '';
+  const warnings = [];
+
+  // 1st Email: Welcome to Slick Electric — Onboarding Successful & Documents Verified
+  try {
+    const welcomeHtml = `
+      <div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;padding:28px;background:#ffffff;border:1px solid #e2e8f0;border-radius:20px;">
+        <div style="margin-bottom:20px;">
+          ${
+            hasLogo
+              ? '<img src="cid:slick-logo" alt="Slick Electric" style="height:40px;width:auto;display:block;" />'
+              : '<div style="display:inline-block;background:#C8F23A;color:#0f172a;font-weight:800;padding:6px 12px;border-radius:8px;font-size:13px;">SLICK ELECTRIC</div>'
+          }
+        </div>
+        <div style="height:2px;background:#C8F23A;margin-bottom:20px;border-radius:2px;"></div>
+        <div style="display:inline-block;background:#ECFCCB;color:#3F6212;font-size:11px;font-weight:800;padding:4px 10px;border-radius:999px;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:10px;">
+          Onboarding Successful • KYC Verified ✓
+        </div>
+        <h2 style="margin:0 0 8px;color:#0f172a;font-size:21px;font-weight:800;">Welcome to Slick Electric, ${driverName}!</h2>
+        <p style="color:#475569;font-size:14px;line-height:1.6;margin:0 0 16px;">
+          Congratulations! Your Slick Electric driver onboarding is successful and all your KYC documents have been reviewed and <strong>verified</strong>.
+        </p>
+        <div style="margin:18px 0;padding:16px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;font-size:13px;color:#334155;">
+          ${slickDriverId ? `<div style="margin-bottom:6px;"><strong>Driver ID:</strong> <span style="font-family:monospace;color:#3F6212;font-weight:700;">${slickDriverId}</span></div>` : ''}
+          ${applicationId ? `<div style="margin-bottom:6px;"><strong>Application ID:</strong> <span style="font-family:monospace;">${applicationId}</span></div>` : ''}
+          <div><strong>KYC Status:</strong> <span style="color:#15803d;font-weight:700;">All Documents Verified ✓</span></div>
+        </div>
+        <p style="color:#475569;font-size:13px;line-height:1.6;margin:0;">
+          ${
+            depositPending
+              ? `Next Step: Please complete your refundable Security Deposit payment (<strong>₹${formattedAmt}</strong>) using the payment email we just sent you so our team can assign your vehicle, battery, and charger.`
+              : 'Your account is cleared for fleet assignment. Our hub team will assign your vehicle, battery, and charger shortly.'
+          }
+        </p>
+      </div>
+    `;
+    await sendBrandedEmail({
+      to: driverEmail,
+      subject: 'Welcome to Slick Electric — Onboarding Successful & Documents Verified',
+      html: welcomeHtml,
+    });
+    welcomeSent = true;
+  } catch (err) {
+    warnings.push(err instanceof Error ? err.message : 'Failed to send Welcome email');
+  }
+
+  // 2nd Email: Security Deposit Payment Request (only if payment not done)
+  if (depositPending) {
+    const baseApiUrl = `${req.protocol}://${req.get('host')}`;
+    try {
+      const linkRes = await createAndEmailDepositPaymentLink({
+        baseApiUrl,
+        driverId,
+        driverEmail,
+        driverName,
+        driverPhone,
+        amountInr: depositAmountInr,
+      });
+      depositEmailSent = true;
+      shortUrl = linkRes.shortUrl;
+      paymentLinkId = linkRes.paymentLinkId;
+    } catch (err) {
+      // Fallback: send branded security deposit reminder email if Razorpay keys aren't available
+      try {
+        const reminderHtml = `
+          <div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;padding:28px;background:#ffffff;border:1px solid #e2e8f0;border-radius:20px;">
+            <div style="margin-bottom:20px;">
+              ${
+                hasLogo
+                  ? '<img src="cid:slick-logo" alt="Slick Electric" style="height:40px;width:auto;display:block;" />'
+                  : '<div style="display:inline-block;background:#C8F23A;color:#0f172a;font-weight:800;padding:6px 12px;border-radius:8px;font-size:13px;">SLICK ELECTRIC</div>'
+              }
+            </div>
+            <div style="height:2px;background:#C8F23A;margin-bottom:20px;border-radius:2px;"></div>
+            <h2 style="margin:0 0 8px;color:#0f172a;font-size:21px;font-weight:800;">Action Required: Security Deposit Payment</h2>
+            <p style="color:#475569;font-size:14px;line-height:1.6;margin:0 0 16px;">
+              Hi <strong>${driverName}</strong>,<br/>
+              All your documents are verified! Please complete your refundable Security Deposit payment of <strong>₹${formattedAmt}</strong> to unlock vehicle, battery, and charger assignment.
+            </p>
+            <div style="margin:20px 0;padding:18px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;">
+              <div style="font-size:12px;color:#64748b;text-transform:uppercase;font-weight:700;">Pending Security Deposit</div>
+              <div style="font-size:28px;font-weight:800;color:#0f172a;margin-top:4px;">₹${formattedAmt}</div>
+            </div>
+            <p style="color:#475569;font-size:13px;line-height:1.6;margin:0;">
+              Please pay online via the payment link shared by your Slick hub coordinator or pay directly at the hub.
+            </p>
+          </div>
+        `;
+        await sendBrandedEmail({
+          to: driverEmail,
+          subject: `Slick Electric — Complete Security Deposit ₹${formattedAmt} After KYC Approval`,
+          html: reminderHtml,
+        });
+        depositEmailSent = true;
+      } catch (remErr) {
+        warnings.push(
+          err instanceof Error
+            ? err.message
+            : remErr instanceof Error
+              ? remErr.message
+              : 'Failed to send Security Deposit email'
+        );
+      }
+    }
+  }
+
+  return res.json({
+    ok: welcomeSent || depositEmailSent,
+    welcomeSent,
+    depositEmailSent,
+    paymentLinkId,
+    shortUrl,
+    amountInr: depositAmountInr,
+    warnings,
+    message: depositPending
+      ? `Sent Welcome/KYC email${depositEmailSent ? ' and Security Deposit payment email' : ''} to ${driverEmail}.`
+      : `Sent Welcome/KYC Verified email to ${driverEmail}.`,
+  });
 });
 
 app.get('/api/payments/razorpay/callback', async (req, res) => {
@@ -3791,21 +4030,157 @@ app.put('/api/drivers/:id', (req, res) => {
   const body = req.body || {};
   const ts = nowIso();
 
-  // If assigning vehicle, mark vehicle Assigned and link active battery/charger
-  if (body.assignedVehicleId !== undefined && body.assignedVehicleId !== existing.assignedVehicleId) {
+  const hasVehField = Object.prototype.hasOwnProperty.call(body, 'assignedVehicleId');
+  const hasBatField = Object.prototype.hasOwnProperty.call(body, 'assignedBatteryId');
+  const hasChgField = Object.prototype.hasOwnProperty.call(body, 'assignedChargerId');
+
+  const nextVehicleId = hasVehField
+    ? body.assignedVehicleId
+      ? String(body.assignedVehicleId).trim()
+      : undefined
+    : existing.assignedVehicleId;
+  const nextBatteryId = hasBatField
+    ? body.assignedBatteryId
+      ? String(body.assignedBatteryId).trim()
+      : undefined
+    : existing.assignedBatteryId;
+  const nextChargerId = hasChgField
+    ? body.assignedChargerId
+      ? String(body.assignedChargerId).trim()
+      : undefined
+    : existing.assignedChargerId;
+
+  // Prevent assigning vehicle/battery/charger before KYC documents are approved
+  const assigningNewVehicle = Boolean(nextVehicleId && nextVehicleId !== existing.assignedVehicleId);
+  const assigningNewBattery = Boolean(nextBatteryId && nextBatteryId !== existing.assignedBatteryId);
+  const assigningNewCharger = Boolean(nextChargerId && nextChargerId !== existing.assignedChargerId);
+  if (assigningNewVehicle || assigningNewBattery || assigningNewCharger) {
+    const mergedForKyc = {
+      ...existing,
+      ...body,
+      documents: body.documents || existing.documents,
+    };
+    if (!isServerDriverKycApproved(mergedForKyc)) {
+      return res.status(400).json({
+        error: 'Approve all required KYC documents before assigning a vehicle, battery, or charger.',
+      });
+    }
+  }
+
+  // Prevent assigning assets that are already assigned to another driver
+  if (nextVehicleId && nextVehicleId !== existing.assignedVehicleId) {
+    const conflict = db.drivers.find(
+      (d) => d.id !== existing.id && d.assignedVehicleId === nextVehicleId
+    );
+    if (conflict) {
+      return res.status(409).json({
+        error: `Vehicle is already assigned to ${conflict.fullName} (${conflict.slickDriverId}).`,
+      });
+    }
+  }
+  if (nextBatteryId && nextBatteryId !== existing.assignedBatteryId) {
+    const conflict = db.drivers.find(
+      (d) => d.id !== existing.id && d.assignedBatteryId === nextBatteryId
+    );
+    if (conflict) {
+      return res.status(409).json({
+        error: `Battery is already assigned to ${conflict.fullName} (${conflict.slickDriverId}).`,
+      });
+    }
+  }
+  if (nextChargerId && nextChargerId !== existing.assignedChargerId) {
+    const conflict = db.drivers.find(
+      (d) => d.id !== existing.id && d.assignedChargerId === nextChargerId
+    );
+    if (conflict) {
+      return res.status(409).json({
+        error: `Charger is already assigned to ${conflict.fullName} (${conflict.slickDriverId}).`,
+      });
+    }
+  }
+
+  // Sync vehicle status
+  if (nextVehicleId !== existing.assignedVehicleId) {
     if (existing.assignedVehicleId) {
       const oldV = db.vehicles.find((v) => v.id === existing.assignedVehicleId);
-      if (oldV && oldV.status === 'Assigned') oldV.status = 'Available';
+      if (oldV && oldV.status === 'Assigned') {
+        oldV.status = 'Available';
+        oldV.updatedAt = ts;
+      }
     }
-    if (body.assignedVehicleId) {
-      const newV = db.vehicles.find((v) => v.id === body.assignedVehicleId);
-      if (newV) newV.status = 'Assigned';
+    if (nextVehicleId) {
+      const newV = db.vehicles.find((v) => v.id === nextVehicleId);
+      if (newV) {
+        newV.status = 'Assigned';
+        newV.updatedAt = ts;
+      }
+    }
+  }
+
+  // Sync battery status
+  if (nextBatteryId !== existing.assignedBatteryId) {
+    if (existing.assignedBatteryId) {
+      const stillInVehicleAsg = db.assignments.some(
+        (a) =>
+          a.componentType === 'battery' &&
+          a.componentId === existing.assignedBatteryId &&
+          a.assignmentStatus === 'Active'
+      );
+      const stillOnOtherDriver = db.drivers.some(
+        (d) => d.id !== existing.id && d.assignedBatteryId === existing.assignedBatteryId
+      );
+      if (!stillInVehicleAsg && !stillOnOtherDriver) {
+        const oldB = db.batteries.find((b) => b.id === existing.assignedBatteryId);
+        if (oldB && oldB.status === 'Assigned') {
+          oldB.status = 'Available';
+          oldB.updatedAt = ts;
+        }
+      }
+    }
+    if (nextBatteryId) {
+      const newB = db.batteries.find((b) => b.id === nextBatteryId);
+      if (newB) {
+        newB.status = 'Assigned';
+        newB.updatedAt = ts;
+      }
+    }
+  }
+
+  // Sync charger status
+  if (nextChargerId !== existing.assignedChargerId) {
+    if (existing.assignedChargerId) {
+      const stillInVehicleAsg = db.assignments.some(
+        (a) =>
+          a.componentType === 'charger' &&
+          a.componentId === existing.assignedChargerId &&
+          a.assignmentStatus === 'Active'
+      );
+      const stillOnOtherDriver = db.drivers.some(
+        (d) => d.id !== existing.id && d.assignedChargerId === existing.assignedChargerId
+      );
+      if (!stillInVehicleAsg && !stillOnOtherDriver) {
+        const oldC = db.chargers.find((c) => c.id === existing.assignedChargerId);
+        if (oldC && oldC.status === 'Assigned') {
+          oldC.status = 'Available';
+          oldC.updatedAt = ts;
+        }
+      }
+    }
+    if (nextChargerId) {
+      const newC = db.chargers.find((c) => c.id === nextChargerId);
+      if (newC) {
+        newC.status = 'Assigned';
+        newC.updatedAt = ts;
+      }
     }
   }
 
   const updated = {
     ...existing,
     ...body,
+    assignedVehicleId: nextVehicleId,
+    assignedBatteryId: nextBatteryId,
+    assignedChargerId: nextChargerId,
     id: existing.id,
     slickDriverId: existing.slickDriverId,
     applicationId: existing.applicationId,
@@ -3826,6 +4201,30 @@ app.delete('/api/drivers/:id', (req, res) => {
   if (removed.assignedVehicleId) {
     const v = db.vehicles.find((item) => item.id === removed.assignedVehicleId);
     if (v && v.status === 'Assigned') v.status = 'Available';
+  }
+  if (removed.assignedBatteryId) {
+    const stillActive = db.assignments.some(
+      (a) =>
+        a.componentType === 'battery' &&
+        a.componentId === removed.assignedBatteryId &&
+        a.assignmentStatus === 'Active'
+    );
+    if (!stillActive) {
+      const b = db.batteries.find((item) => item.id === removed.assignedBatteryId);
+      if (b && b.status === 'Assigned') b.status = 'Available';
+    }
+  }
+  if (removed.assignedChargerId) {
+    const stillActive = db.assignments.some(
+      (a) =>
+        a.componentType === 'charger' &&
+        a.componentId === removed.assignedChargerId &&
+        a.assignmentStatus === 'Active'
+    );
+    if (!stillActive) {
+      const c = db.chargers.find((item) => item.id === removed.assignedChargerId);
+      if (c && c.status === 'Assigned') c.status = 'Available';
+    }
   }
 
   db.media = db.media.filter((m) => {

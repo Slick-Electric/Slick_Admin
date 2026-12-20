@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   ArrowLeft,
+  Bike,
   Briefcase,
   Eye,
   Mail,
@@ -9,11 +10,14 @@ import {
   Save,
   ShieldCheck,
   Smartphone,
+  Unlink,
+  UploadCloud,
   User,
 } from 'lucide-react';
 import type {
   Battery,
   Charger,
+  ComponentAssignment,
   DepositSettings,
   DocumentVerificationStatus,
   Driver,
@@ -22,15 +26,41 @@ import type {
   SubscriptionPlan,
   Vehicle,
 } from '../../types';
-import { api } from '../../services/api';
+import { api, uploadMediaFile, validateMediaFile } from '../../services/api';
+import { lookupIndianPinCode } from '../../utils/pincodeLookup';
+import {
+  getAssignableBatteriesForDriver,
+  getAssignableChargersForDriver,
+  getAssignableVehiclesForDriver,
+} from '../../utils/assignments';
+import { getKycApprovalProgress, isDriverKycApproved } from '../../utils/kyc';
 import { FieldLabel, Input, Select, StatusBadge } from '../ui/Common';
 import { DriverSubscriptionSection } from './DriverSubscriptionSection';
 
+const DELIVERY_COMPANIES = [
+  'Ekart',
+  'Shadowfax',
+  'Blinkit',
+  'Zepto',
+  'Swiggy',
+  'Zomato',
+  'Amazon',
+  'Flipkart',
+  'Delhivery',
+  'Xpressbees',
+  'Porter',
+  'BigBasket',
+  'Dunzo',
+  'Other',
+] as const;
+
 interface DriverEditViewProps {
   driver: Driver;
+  drivers: Driver[];
   vehicles: Vehicle[];
   batteries: Battery[];
   chargers: Charger[];
+  assignments: ComponentAssignment[];
   depositSettings: DepositSettings;
   subscriptionPlans: SubscriptionPlan[];
   appStatuses: DriverApplicationStatus[];
@@ -44,9 +74,11 @@ interface DriverEditViewProps {
 
 export const DriverEditView: React.FC<DriverEditViewProps> = ({
   driver,
+  drivers,
   vehicles,
   batteries,
   chargers,
+  assignments,
   depositSettings,
   subscriptionPlans,
   appStatuses,
@@ -66,6 +98,8 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
   const [alternateMobile, setAlternateMobile] = useState(driver.alternateMobile || '');
   const [dateOfBirth, setDateOfBirth] = useState(driver.dateOfBirth || '');
   const [gender, setGender] = useState<Driver['gender']>(driver.gender || '');
+  const [profilePhotoPath, setProfilePhotoPath] = useState(driver.profilePhotoPath || '');
+  const [profilePhotoUrl, setProfilePhotoUrl] = useState(driver.profilePhotoUrl || '');
   const [residentialAddress, setResidentialAddress] = useState(
     driver.residentialAddress || ''
   );
@@ -79,23 +113,75 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
     driver.emergencyContactNumber || ''
   );
 
+  // Step 2: Employment
+  const [currentlyWorking, setCurrentlyWorking] = useState<
+    'Yes' | 'No' | 'Planning to Join'
+  >(driver.currentlyWorking || 'Yes');
   const [deliveryCompany, setDeliveryCompany] = useState(driver.deliveryCompany || '');
   const [otherCompanyName, setOtherCompanyName] = useState(driver.otherCompanyName || '');
   const [employeePartnerId, setEmployeePartnerId] = useState(
     driver.employeePartnerId || ''
   );
+  const [employmentType, setEmploymentType] = useState<Driver['employmentType']>(
+    driver.employmentType || ''
+  );
   const [jobRole, setJobRole] = useState<Driver['jobRole']>(driver.jobRole || '');
-  const [hubName, setHubName] = useState(driver.hubName || '');
+  const [workingSince, setWorkingSince] = useState(driver.workingSince || '');
+  const [totalDeliveryExperience, setTotalDeliveryExperience] = useState(
+    driver.totalDeliveryExperience || ''
+  );
+
+  // Step 3: Working Location
+  const [workingPinCode, setWorkingPinCode] = useState(driver.workingPinCode || '');
   const [workingCity, setWorkingCity] = useState(driver.workingCity || '');
   const [workingState, setWorkingState] = useState(driver.workingState || '');
+  const [hubName, setHubName] = useState(driver.hubName || '');
+  const [hubBranchId, setHubBranchId] = useState(driver.hubBranchId || '');
+  const [hubAddress, setHubAddress] = useState(driver.hubAddress || '');
+  const [workingAreaLocality, setWorkingAreaLocality] = useState(
+    driver.workingAreaLocality || ''
+  );
+  const [preferredDeliveryArea, setPreferredDeliveryArea] = useState(
+    driver.preferredDeliveryArea || ''
+  );
+  const [hubContactNumber, setHubContactNumber] = useState(
+    driver.hubContactNumber || ''
+  );
+
+  // Step 4: Delivery Work
   const [deliveryWorkType, setDeliveryWorkType] = useState<Driver['deliveryWorkType']>(
     driver.deliveryWorkType || ''
+  );
+  const [avgDailyDistanceKm, setAvgDailyDistanceKm] = useState(
+    driver.avgDailyDistanceKm !== undefined && driver.avgDailyDistanceKm !== ''
+      ? String(driver.avgDailyDistanceKm)
+      : ''
+  );
+  const [avgWorkingHours, setAvgWorkingHours] = useState(
+    driver.avgWorkingHours !== undefined && driver.avgWorkingHours !== ''
+      ? String(driver.avgWorkingHours)
+      : ''
+  );
+  const [workingDaysPerWeek, setWorkingDaysPerWeek] = useState(
+    driver.workingDaysPerWeek !== undefined && driver.workingDaysPerWeek !== ''
+      ? String(driver.workingDaysPerWeek)
+      : ''
   );
   const [preferredShift, setPreferredShift] = useState<Driver['preferredShift']>(
     driver.preferredShift || ''
   );
+
+  // Step 5: Driving & Vehicle
+  const [drivingExperience, setDrivingExperience] = useState(
+    driver.drivingExperience || ''
+  );
+  const [currentVehicleType, setCurrentVehicleType] = useState<
+    Driver['currentVehicleType']
+  >(driver.currentVehicleType || '');
   const [hasValidDl, setHasValidDl] = useState(Boolean(driver.hasValidDl));
   const [dlNumber, setDlNumber] = useState(driver.dlNumber || '');
+  const [dlExpiryDate, setDlExpiryDate] = useState(driver.dlExpiryDate || '');
+  const [uploadingKey, setUploadingKey] = useState<string | null>(null);
 
   const [assignedVehicleId, setAssignedVehicleId] = useState(
     driver.assignedVehicleId || ''
@@ -120,6 +206,90 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
   const depAmt = Number(driver.depositAmountInr ?? depositSettings.fixedAmountInr ?? 5000);
   const blockedByDeposit =
     depositSettings.requireBeforeAssignment && depStatus === 'Pending';
+  const kycProgress = getKycApprovalProgress({
+    hasValidDl,
+    currentlyWorking,
+    documents,
+  });
+  const kycApproved = kycProgress.allApproved;
+  const blockedVehicleByRules = !kycApproved || blockedByDeposit;
+  const blockedComponentByRules = !kycApproved;
+
+  const handleHomePinChange = async (raw: string) => {
+    const clean = raw.replace(/\D/g, '').slice(0, 6);
+    setPinCode(clean);
+    if (clean.length === 6) {
+      const match = await lookupIndianPinCode(clean);
+      if (match) {
+        setStateName(match.state);
+        setCity(match.city);
+      }
+    }
+  };
+
+  const handleWorkingPinChange = async (raw: string) => {
+    const clean = raw.replace(/\D/g, '').slice(0, 6);
+    setWorkingPinCode(clean);
+    if (clean.length === 6) {
+      const match = await lookupIndianPinCode(clean);
+      if (match) {
+        setWorkingState(match.state);
+        setWorkingCity(match.city);
+      }
+    }
+  };
+
+  const handleProfilePhotoUpload = async (file: File) => {
+    const err = validateMediaFile(file, 'image');
+    if (err) {
+      setErrorMsg(err);
+      return;
+    }
+    setUploadingKey('profile_photo');
+    setErrorMsg(null);
+    try {
+      const record = await uploadMediaFile(file, 'driver', driver.id, 'profile_photo');
+      setProfilePhotoPath(record.storagePath);
+      setProfilePhotoUrl(record.url || '');
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : 'Profile photo upload failed');
+    } finally {
+      setUploadingKey(null);
+    }
+  };
+
+  const handleKycDocUpload = async (docType: DriverDocType, file: File) => {
+    const err = validateMediaFile(file, 'document');
+    if (err) {
+      setErrorMsg(err);
+      return;
+    }
+    setUploadingKey(docType);
+    setErrorMsg(null);
+    try {
+      const record = await uploadMediaFile(file, 'driver', driver.id, docType);
+      setDocuments((prev) => ({
+        ...prev,
+        [docType]: {
+          ...prev?.[docType],
+          id: record.id,
+          driverId: driver.id,
+          docType,
+          originalFilename: record.originalFilename,
+          storagePath: record.storagePath,
+          mimeType: record.mimeType,
+          fileSizeBytes: record.fileSizeBytes,
+          url: record.url,
+          verificationStatus: 'Uploaded',
+          uploadedAt: record.uploadedAt,
+        },
+      }));
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : 'Document upload failed');
+    } finally {
+      setUploadingKey(null);
+    }
+  };
 
   const handleSaveAll = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -130,10 +300,32 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
     setSaving(true);
     setErrorMsg(null);
     try {
-      const nextStatus =
-        assignedVehicleId && applicationStatus === 'Vehicle Assignment Pending'
-          ? 'Active'
-          : applicationStatus;
+      const wasApproved = isDriverKycApproved(driver);
+      let nextStatus: DriverApplicationStatus = applicationStatus;
+      if (kycApproved) {
+        if (
+          assignedVehicleId &&
+          (nextStatus === 'Vehicle Assignment Pending' ||
+            nextStatus === 'Documents Verification Pending' ||
+            nextStatus === 'Registration Completed' ||
+            nextStatus === 'Admin Approval Pending')
+        ) {
+          nextStatus = 'Active';
+        } else if (
+          !assignedVehicleId &&
+          (nextStatus === 'Documents Verification Pending' ||
+            nextStatus === 'Registration Completed' ||
+            nextStatus === 'Admin Approval Pending')
+        ) {
+          nextStatus = 'Vehicle Assignment Pending';
+        }
+      } else if (
+        nextStatus === 'Registration Completed' ||
+        nextStatus === 'Vehicle Assignment Pending' ||
+        nextStatus === 'Admin Approval Pending'
+      ) {
+        nextStatus = 'Documents Verification Pending';
+      }
 
       await api.updateDriver(driver.id, {
         applicationStatus: nextStatus,
@@ -143,29 +335,59 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
         alternateMobile: alternateMobile.trim() || undefined,
         dateOfBirth: dateOfBirth || undefined,
         gender,
+        profilePhotoPath: profilePhotoPath || undefined,
         residentialAddress: residentialAddress.trim() || undefined,
         city: city.trim() || undefined,
         state: stateName.trim() || undefined,
         pinCode: pinCode.trim() || undefined,
         emergencyContactName: emergencyContactName.trim() || undefined,
         emergencyContactNumber: emergencyContactNumber.trim() || undefined,
+        currentlyWorking,
         deliveryCompany: deliveryCompany.trim() || undefined,
         otherCompanyName: otherCompanyName.trim() || undefined,
         employeePartnerId: employeePartnerId.trim() || undefined,
+        employmentType,
         jobRole,
-        hubName: hubName.trim() || undefined,
+        workingSince: workingSince || undefined,
+        totalDeliveryExperience: totalDeliveryExperience.trim() || undefined,
+        workingPinCode: workingPinCode.trim() || undefined,
         workingCity: workingCity.trim() || undefined,
         workingState: workingState.trim() || undefined,
+        hubName: hubName.trim() || undefined,
+        hubBranchId: hubBranchId.trim() || undefined,
+        hubAddress: hubAddress.trim() || undefined,
+        workingAreaLocality: workingAreaLocality.trim() || undefined,
+        preferredDeliveryArea: preferredDeliveryArea.trim() || undefined,
+        hubContactNumber: hubContactNumber.trim() || undefined,
         deliveryWorkType,
+        avgDailyDistanceKm: avgDailyDistanceKm.trim() === '' ? '' : Number(avgDailyDistanceKm),
+        avgWorkingHours: avgWorkingHours.trim() === '' ? '' : Number(avgWorkingHours),
+        workingDaysPerWeek: workingDaysPerWeek.trim() === '' ? '' : Number(workingDaysPerWeek),
         preferredShift,
+        drivingExperience: drivingExperience.trim() || undefined,
+        currentVehicleType,
         hasValidDl,
         dlNumber: dlNumber.trim() || undefined,
-        assignedVehicleId: assignedVehicleId || undefined,
-        assignedBatteryId: assignedBatteryId || undefined,
-        assignedChargerId: assignedChargerId || undefined,
+        dlExpiryDate: dlExpiryDate || undefined,
+        assignedVehicleId: assignedVehicleId || null,
+        assignedBatteryId: assignedBatteryId || null,
+        assignedChargerId: assignedChargerId || null,
         liveMapUrl: liveMapUrl.trim(),
         documents,
       });
+      if (!wasApproved && kycApproved) {
+        await api
+          .sendKycApprovedEmails(driver.id, {
+            driverName: fullName.trim(),
+            driverEmail: (email || '').trim(),
+            driverPhone: mobileNumber.trim(),
+            slickDriverId: driver.slickDriverId,
+            applicationId: driver.applicationId,
+            depositStatus: depStatus,
+            depositAmountInr: depAmt,
+          })
+          .catch(() => undefined);
+      }
       await onSaved();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save driver details');
@@ -227,7 +449,7 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
         </div>
       )}
 
-      {/* 1. Status & Personal Information */}
+      {/* 1. Status & Personal Information (Step 1) */}
       <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4 shadow-2xs">
         <div className="flex items-center gap-2">
           <User className="w-4 h-4 text-[#3F6212]" />
@@ -236,137 +458,255 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
           </h3>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div>
-            <FieldLabel label="Application Status" />
-            <Select
-              value={applicationStatus}
-              onChange={(e) =>
-                setApplicationStatus(e.target.value as DriverApplicationStatus)
-              }
-            >
-              {appStatuses.map((st) => (
-                <option key={st} value={st}>
-                  {st}
-                </option>
-              ))}
-            </Select>
+        <div className="grid grid-cols-1 lg:grid-cols-4 gap-4 items-start">
+          {/* Profile Photo */}
+          <div className="lg:col-span-1 rounded-2xl bg-slate-50 border border-slate-200 p-4 flex lg:flex-col items-center gap-4 text-left lg:text-center">
+            <div className="w-20 h-20 rounded-2xl bg-white border border-slate-200 overflow-hidden flex items-center justify-center shrink-0">
+              {profilePhotoUrl ? (
+                <img
+                  src={profilePhotoUrl}
+                  alt={fullName || 'Profile'}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <UploadCloud className="w-7 h-7 text-slate-400" />
+              )}
+            </div>
+            <div className="flex-1 lg:flex-none">
+              <p className="text-xs font-bold text-slate-950">Profile Photo</p>
+              <p className="text-[11px] text-slate-500 mt-0.5">JPG / PNG / WEBP</p>
+              <label className="mt-2.5 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#ECFCCB] text-[#3F6212] text-xs font-bold cursor-pointer hover:bg-[#D9F99D]">
+                {uploadingKey === 'profile_photo'
+                  ? 'Uploading...'
+                  : profilePhotoUrl
+                    ? 'Change Photo'
+                    : 'Upload Photo'}
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void handleProfilePhotoUpload(f);
+                  }}
+                />
+              </label>
+            </div>
           </div>
-          <div>
-            <FieldLabel label="Full Name" required />
-            <Input
-              value={fullName}
-              onChange={(e) => setFullName(e.target.value)}
-              placeholder="Driver full name"
-            />
-          </div>
-          <div>
-            <FieldLabel label="Mobile Number" required />
-            <Input
-              value={mobileNumber}
-              onChange={(e) => setMobileNumber(e.target.value)}
-              placeholder="+91 98XXXXXXXX"
-            />
-          </div>
-          <div>
-            <FieldLabel label="Email Address" />
-            <Input
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="driver@email.com"
-            />
-          </div>
-          <div>
-            <FieldLabel label="Alternate Mobile" />
-            <Input
-              value={alternateMobile}
-              onChange={(e) => setAlternateMobile(e.target.value)}
-              placeholder="Optional"
-            />
-          </div>
-          <div>
-            <FieldLabel label="Date of Birth" />
-            <Input
-              type="date"
-              value={dateOfBirth}
-              onChange={(e) => setDateOfBirth(e.target.value)}
-            />
-          </div>
-          <div>
-            <FieldLabel label="Gender" />
-            <Select
-              value={gender || ''}
-              onChange={(e) => setGender(e.target.value as Driver['gender'])}
-            >
-              <option value="">Select</option>
-              <option value="Male">Male</option>
-              <option value="Female">Female</option>
-              <option value="Other">Other</option>
-              <option value="Prefer not to say">Prefer not to say</option>
-            </Select>
-          </div>
-          <div className="md:col-span-2">
-            <FieldLabel label="Residential Address" />
-            <Input
-              value={residentialAddress}
-              onChange={(e) => setResidentialAddress(e.target.value)}
-              placeholder="Street, area"
-            />
-          </div>
-          <div>
-            <FieldLabel label="City" />
-            <Input value={city} onChange={(e) => setCity(e.target.value)} />
-          </div>
-          <div>
-            <FieldLabel label="State" />
-            <Input value={stateName} onChange={(e) => setStateName(e.target.value)} />
-          </div>
-          <div>
-            <FieldLabel label="Pin Code" />
-            <Input value={pinCode} onChange={(e) => setPinCode(e.target.value)} />
-          </div>
-          <div>
-            <FieldLabel label="Emergency Contact Name" />
-            <Input
-              value={emergencyContactName}
-              onChange={(e) => setEmergencyContactName(e.target.value)}
-            />
-          </div>
-          <div>
-            <FieldLabel label="Emergency Contact Number" />
-            <Input
-              value={emergencyContactNumber}
-              onChange={(e) => setEmergencyContactNumber(e.target.value)}
-            />
+
+          <div className="lg:col-span-3 grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <FieldLabel label="Application Status" />
+              <Select
+                value={applicationStatus}
+                onChange={(e) =>
+                  setApplicationStatus(e.target.value as DriverApplicationStatus)
+                }
+              >
+                {appStatuses.map((st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <div>
+              <FieldLabel label="Full Name" required />
+              <Input
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+                placeholder="Driver full name"
+              />
+            </div>
+            <div>
+              <FieldLabel
+                label="Mobile Number"
+                hint={driver.otpVerified ? 'OTP Verified ✓' : undefined}
+                required
+              />
+              <Input
+                value={mobileNumber}
+                onChange={(e) => setMobileNumber(e.target.value)}
+                placeholder="+91 98XXXXXXXX"
+              />
+            </div>
+            <div>
+              <FieldLabel
+                label="Email Address"
+                hint={driver.emailVerified ? 'Verified ✓' : undefined}
+              />
+              <Input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="driver@email.com"
+              />
+            </div>
+            <div>
+              <FieldLabel label="Alternate Mobile" />
+              <Input
+                value={alternateMobile}
+                onChange={(e) => setAlternateMobile(e.target.value)}
+                placeholder="Optional"
+              />
+            </div>
+            <div>
+              <FieldLabel label="Date of Birth" />
+              <Input
+                type="date"
+                value={dateOfBirth}
+                onChange={(e) => setDateOfBirth(e.target.value)}
+              />
+            </div>
+            <div>
+              <FieldLabel label="Gender" />
+              <Select
+                value={gender || ''}
+                onChange={(e) => setGender(e.target.value as Driver['gender'])}
+              >
+                <option value="">Select</option>
+                <option value="Male">Male</option>
+                <option value="Female">Female</option>
+                <option value="Other">Other</option>
+                <option value="Prefer not to say">Prefer not to say</option>
+              </Select>
+            </div>
+            <div>
+              <FieldLabel label="PIN Code" hint="Auto-fills" />
+              <Input
+                value={pinCode}
+                onChange={(e) => void handleHomePinChange(e.target.value)}
+                placeholder="6-digit PIN"
+                inputMode="numeric"
+              />
+            </div>
+            <div>
+              <FieldLabel label="State" />
+              <Input value={stateName} onChange={(e) => setStateName(e.target.value)} />
+            </div>
+            <div>
+              <FieldLabel label="City" />
+              <Input value={city} onChange={(e) => setCity(e.target.value)} />
+            </div>
+            <div className="md:col-span-2">
+              <FieldLabel label="Residential Address" />
+              <Input
+                value={residentialAddress}
+                onChange={(e) => setResidentialAddress(e.target.value)}
+                placeholder="House no., street, landmark"
+              />
+            </div>
+            <div>
+              <FieldLabel label="Emergency Contact Name" />
+              <Input
+                value={emergencyContactName}
+                onChange={(e) => setEmergencyContactName(e.target.value)}
+              />
+            </div>
+            <div>
+              <FieldLabel label="Emergency Contact Number" />
+              <Input
+                value={emergencyContactNumber}
+                onChange={(e) => setEmergencyContactNumber(e.target.value)}
+              />
+            </div>
           </div>
         </div>
       </div>
 
-      {/* 2. Employment & Hub */}
+      {/* 2. Employment Information (Step 2) */}
       <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4 shadow-2xs">
         <div className="flex items-center gap-2">
           <Briefcase className="w-4 h-4 text-[#3F6212]" />
           <h3 className="text-sm font-bold text-slate-950">
-            Employment, Hub &amp; Driving Licence
+            Employment Information
           </h3>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div>
-            <FieldLabel label="Delivery Company" />
-            <Input
-              value={deliveryCompany}
-              onChange={(e) => setDeliveryCompany(e.target.value)}
-              placeholder="e.g. Zepto, Swiggy"
-            />
+            <FieldLabel label="Currently Working with Delivery Company?" />
+            <Select
+              value={currentlyWorking}
+              onChange={(e) =>
+                setCurrentlyWorking(e.target.value as 'Yes' | 'No' | 'Planning to Join')
+              }
+            >
+              <option value="Yes">Yes</option>
+              <option value="No">No</option>
+              <option value="Planning to Join">Planning to Join</option>
+            </Select>
           </div>
           <div>
-            <FieldLabel label="Partner ID" />
+            <FieldLabel label="Delivery Company" />
+            <Select
+              value={
+                DELIVERY_COMPANIES.includes(
+                  deliveryCompany as (typeof DELIVERY_COMPANIES)[number]
+                )
+                  ? deliveryCompany
+                  : deliveryCompany
+                    ? 'Other'
+                    : ''
+              }
+              onChange={(e) => {
+                const val = e.target.value;
+                setDeliveryCompany(val);
+                if (val !== 'Other') setOtherCompanyName('');
+              }}
+            >
+              <option value="">Select company...</option>
+              {DELIVERY_COMPANIES.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </Select>
+          </div>
+          {(deliveryCompany === 'Other' ||
+            (deliveryCompany &&
+              !DELIVERY_COMPANIES.includes(
+                deliveryCompany as (typeof DELIVERY_COMPANIES)[number]
+              ))) && (
+            <div>
+              <FieldLabel label="Other Company Name" />
+              <Input
+                value={
+                  deliveryCompany === 'Other'
+                    ? otherCompanyName
+                    : otherCompanyName || deliveryCompany
+                }
+                onChange={(e) => {
+                  setDeliveryCompany('Other');
+                  setOtherCompanyName(e.target.value);
+                }}
+                placeholder="Enter company name"
+              />
+            </div>
+          )}
+          <div>
+            <FieldLabel label="Employee / Delivery Partner ID" />
             <Input
               value={employeePartnerId}
               onChange={(e) => setEmployeePartnerId(e.target.value)}
             />
+          </div>
+          <div>
+            <FieldLabel label="Employment Type" />
+            <Select
+              value={employmentType || ''}
+              onChange={(e) =>
+                setEmploymentType(e.target.value as Driver['employmentType'])
+              }
+            >
+              <option value="">Select type...</option>
+              <option value="Full-time">Full-time</option>
+              <option value="Part-time">Part-time</option>
+              <option value="Freelancer">Freelancer</option>
+              <option value="Independent Delivery Partner">
+                Independent Delivery Partner
+              </option>
+            </Select>
           </div>
           <div>
             <FieldLabel label="Job Role" />
@@ -376,7 +716,9 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
             >
               <option value="">Select Role</option>
               <option value="Delivery Executive">Delivery Executive</option>
-              <option value="Pickup & Delivery Executive">Pickup &amp; Delivery Executive</option>
+              <option value="Pickup & Delivery Executive">
+                Pickup &amp; Delivery Executive
+              </option>
               <option value="Warehouse Associate">Warehouse Associate</option>
               <option value="Hub Operations">Hub Operations</option>
               <option value="Courier Partner">Courier Partner</option>
@@ -384,14 +726,41 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
             </Select>
           </div>
           <div>
-            <FieldLabel label="Working Hub" />
-            <Input value={hubName} onChange={(e) => setHubName(e.target.value)} />
+            <FieldLabel label="Working Since" />
+            <Input
+              type="month"
+              value={workingSince}
+              onChange={(e) => setWorkingSince(e.target.value)}
+            />
           </div>
           <div>
-            <FieldLabel label="Working City" />
+            <FieldLabel label="Total Delivery Experience" />
             <Input
-              value={workingCity}
-              onChange={(e) => setWorkingCity(e.target.value)}
+              value={totalDeliveryExperience}
+              onChange={(e) => setTotalDeliveryExperience(e.target.value)}
+              placeholder="e.g. 1.5 Years"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* 3. Working Location Details (Step 3) */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4 shadow-2xs">
+        <div className="flex items-center gap-2">
+          <MapPin className="w-4 h-4 text-[#3F6212]" />
+          <h3 className="text-sm font-bold text-slate-950">
+            Working Location Details
+          </h3>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div>
+            <FieldLabel label="Working PIN Code" hint="Auto-fills" />
+            <Input
+              value={workingPinCode}
+              onChange={(e) => void handleWorkingPinChange(e.target.value)}
+              placeholder="6-digit hub PIN code"
+              inputMode="numeric"
             />
           </div>
           <div>
@@ -402,7 +771,71 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
             />
           </div>
           <div>
-            <FieldLabel label="Work Type" />
+            <FieldLabel label="Working City" />
+            <Input
+              value={workingCity}
+              onChange={(e) => setWorkingCity(e.target.value)}
+            />
+          </div>
+          <div>
+            <FieldLabel label="Company / Delivery Hub Name" />
+            <Input value={hubName} onChange={(e) => setHubName(e.target.value)} />
+          </div>
+          <div>
+            <FieldLabel label="Hub / Branch ID" />
+            <Input
+              value={hubBranchId}
+              onChange={(e) => setHubBranchId(e.target.value)}
+              placeholder="e.g. KRM-04"
+            />
+          </div>
+          <div>
+            <FieldLabel label="Hub Contact Number" />
+            <Input
+              value={hubContactNumber}
+              onChange={(e) => setHubContactNumber(e.target.value)}
+              placeholder="+91 80XXXXXXXX"
+            />
+          </div>
+          <div className="md:col-span-3">
+            <FieldLabel label="Hub Address" />
+            <Input
+              value={hubAddress}
+              onChange={(e) => setHubAddress(e.target.value)}
+              placeholder="Hub street address & landmark"
+            />
+          </div>
+          <div>
+            <FieldLabel label="Working Area / Locality" />
+            <Input
+              value={workingAreaLocality}
+              onChange={(e) => setWorkingAreaLocality(e.target.value)}
+              placeholder="e.g. Koramangala"
+            />
+          </div>
+          <div className="md:col-span-2">
+            <FieldLabel label="Preferred Delivery Area" />
+            <Input
+              value={preferredDeliveryArea}
+              onChange={(e) => setPreferredDeliveryArea(e.target.value)}
+              placeholder="e.g. HSR Layout / Indiranagar"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* 4. Delivery Work & Driving Information (Steps 4 & 5) */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4 shadow-2xs">
+        <div className="flex items-center gap-2">
+          <Bike className="w-4 h-4 text-[#3F6212]" />
+          <h3 className="text-sm font-bold text-slate-950">
+            Delivery Work &amp; Driving Details
+          </h3>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div>
+            <FieldLabel label="Delivery Work Type" />
             <Select
               value={deliveryWorkType || ''}
               onChange={(e) =>
@@ -421,7 +854,36 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
             </Select>
           </div>
           <div>
-            <FieldLabel label="Preferred Shift" />
+            <FieldLabel label="Avg Daily Riding Distance (KM)" />
+            <Input
+              type="number"
+              value={avgDailyDistanceKm}
+              onChange={(e) => setAvgDailyDistanceKm(e.target.value)}
+              placeholder="e.g. 80"
+            />
+          </div>
+          <div>
+            <FieldLabel label="Avg Working Hours" />
+            <Input
+              type="number"
+              value={avgWorkingHours}
+              onChange={(e) => setAvgWorkingHours(e.target.value)}
+              placeholder="e.g. 9"
+            />
+          </div>
+          <div>
+            <FieldLabel label="Working Days Per Week" />
+            <Input
+              type="number"
+              min={1}
+              max={7}
+              value={workingDaysPerWeek}
+              onChange={(e) => setWorkingDaysPerWeek(e.target.value)}
+              placeholder="e.g. 6"
+            />
+          </div>
+          <div>
+            <FieldLabel label="Preferred Working Shift" />
             <Select
               value={preferredShift || ''}
               onChange={(e) =>
@@ -437,7 +899,32 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
             </Select>
           </div>
           <div>
-            <FieldLabel label="Driving Licence" />
+            <FieldLabel label="Driving Experience" />
+            <Input
+              value={drivingExperience}
+              onChange={(e) => setDrivingExperience(e.target.value)}
+              placeholder="e.g. 3 Years"
+            />
+          </div>
+          <div>
+            <FieldLabel label="Current Vehicle Type" />
+            <Select
+              value={currentVehicleType || ''}
+              onChange={(e) =>
+                setCurrentVehicleType(e.target.value as Driver['currentVehicleType'])
+              }
+            >
+              <option value="">Select current vehicle...</option>
+              <option value="Petrol Bike">Petrol Bike</option>
+              <option value="Electric Bike">Electric Bike</option>
+              <option value="Electric Scooter">Electric Scooter</option>
+              <option value="Bicycle">Bicycle</option>
+              <option value="Company Vehicle">Company Vehicle</option>
+              <option value="No Vehicle">No Vehicle</option>
+            </Select>
+          </div>
+          <div>
+            <FieldLabel label="Valid Driving Licence?" />
             <Select
               value={hasValidDl ? 'yes' : 'no'}
               onChange={(e) => setHasValidDl(e.target.value === 'yes')}
@@ -447,10 +934,24 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
             </Select>
           </div>
           {hasValidDl && (
-            <div>
-              <FieldLabel label="DL Number" />
-              <Input value={dlNumber} onChange={(e) => setDlNumber(e.target.value)} />
-            </div>
+            <>
+              <div>
+                <FieldLabel label="Driving Licence Number" />
+                <Input
+                  value={dlNumber}
+                  onChange={(e) => setDlNumber(e.target.value.toUpperCase())}
+                  placeholder="e.g. KA01 20200048192"
+                />
+              </div>
+              <div>
+                <FieldLabel label="Licence Expiry Date" />
+                <Input
+                  type="date"
+                  value={dlExpiryDate}
+                  onChange={(e) => setDlExpiryDate(e.target.value)}
+                />
+              </div>
+            </>
           )}
         </div>
       </div>
@@ -651,55 +1152,130 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
         </div>
 
         {/* Fleet Assignment Dropdowns */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <div>
-            <FieldLabel
-              label="Assigned Vehicle"
-              hint={blockedByDeposit ? 'Pay or skip deposit first' : undefined}
-            />
-            <Select
-              value={assignedVehicleId}
-              disabled={blockedByDeposit}
-              onChange={(e) => setAssignedVehicleId(e.target.value)}
-            >
-              <option value="">Unassigned</option>
-              {vehicles.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.slickVehicleId} — {v.registrationNumber} ({v.brand} {v.model})
-                </option>
-              ))}
-            </Select>
-          </div>
-          <div>
-            <FieldLabel label="Assigned Battery (JBD BMS)" />
-            <Select
-              value={assignedBatteryId}
-              onChange={(e) => setAssignedBatteryId(e.target.value)}
-            >
-              <option value="">Unassigned</option>
-              {batteries.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.slickBatteryId} — {b.serialNumber}{' '}
-                  {b.bmsMacAddress ? `[${b.bmsMacAddress}]` : ''}
-                </option>
-              ))}
-            </Select>
-          </div>
-          <div>
-            <FieldLabel label="Assigned Charger" />
-            <Select
-              value={assignedChargerId}
-              onChange={(e) => setAssignedChargerId(e.target.value)}
-            >
-              <option value="">Unassigned</option>
-              {chargers.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.slickChargerId} — {c.serialNumber}
-                </option>
-              ))}
-            </Select>
-          </div>
-        </div>
+        {(() => {
+          const assignableVehicles = getAssignableVehiclesForDriver(driver, drivers, vehicles);
+          const assignableBatteries = getAssignableBatteriesForDriver(
+            driver,
+            drivers,
+            batteries,
+            assignments
+          );
+          const assignableChargers = getAssignableChargersForDriver(
+            driver,
+            drivers,
+            chargers,
+            assignments
+          );
+          return (
+            <div className="space-y-3">
+              {!kycApproved && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-900">
+                  Approve all required KYC documents below ({kycProgress.verifiedCount}/
+                  {kycProgress.requiredCount} verified) before assigning a vehicle, battery, or charger.
+                </div>
+              )}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <FieldLabel
+                    label="Assigned Vehicle"
+                    hint={
+                      !kycApproved
+                        ? 'Approve KYC docs first'
+                        : blockedByDeposit
+                          ? 'Pay or skip deposit first'
+                          : undefined
+                    }
+                  />
+                  {assignedVehicleId && (
+                    <button
+                      type="button"
+                      onClick={() => setAssignedVehicleId('')}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-600 hover:text-red-700"
+                    >
+                      <Unlink className="w-3 h-3" />
+                      Remove
+                    </button>
+                  )}
+                </div>
+                <Select
+                  value={assignedVehicleId}
+                  disabled={blockedVehicleByRules}
+                  onChange={(e) => setAssignedVehicleId(e.target.value)}
+                >
+                  <option value="">Unassigned</option>
+                  {assignableVehicles.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.slickVehicleId} — {v.registrationNumber} ({v.brand} {v.model})
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <FieldLabel
+                    label="Assigned Battery (JBD BMS)"
+                    hint={!kycApproved ? 'Approve KYC docs first' : undefined}
+                  />
+                  {assignedBatteryId && (
+                    <button
+                      type="button"
+                      onClick={() => setAssignedBatteryId('')}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-600 hover:text-red-700"
+                    >
+                      <Unlink className="w-3 h-3" />
+                      Remove
+                    </button>
+                  )}
+                </div>
+                <Select
+                  value={assignedBatteryId}
+                  disabled={blockedComponentByRules}
+                  onChange={(e) => setAssignedBatteryId(e.target.value)}
+                >
+                  <option value="">Unassigned</option>
+                  {assignableBatteries.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.slickBatteryId} — {b.serialNumber}{' '}
+                      {b.bmsMacAddress ? `[${b.bmsMacAddress}]` : ''}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <FieldLabel
+                    label="Assigned Charger"
+                    hint={!kycApproved ? 'Approve KYC docs first' : undefined}
+                  />
+                  {assignedChargerId && (
+                    <button
+                      type="button"
+                      onClick={() => setAssignedChargerId('')}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-600 hover:text-red-700"
+                    >
+                      <Unlink className="w-3 h-3" />
+                      Remove
+                    </button>
+                  )}
+                </div>
+                <Select
+                  value={assignedChargerId}
+                  disabled={blockedComponentByRules}
+                  onChange={(e) => setAssignedChargerId(e.target.value)}
+                >
+                  <option value="">Unassigned</option>
+                  {assignableChargers.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.slickChargerId} — {c.serialNumber}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Subscription Plan & Payment Manager */}
         <DriverSubscriptionSection
@@ -753,8 +1329,8 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
                   <StatusBadge status={doc?.verificationStatus || 'Not Uploaded'} />
                 </div>
 
-                <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200">
-                  <div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
+                  <div className="flex items-center gap-1.5">
                     {doc?.url && (
                       <button
                         type="button"
@@ -771,6 +1347,22 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
                         Preview
                       </button>
                     )}
+                    <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#ECFCCB] text-[#3F6212] text-xs font-bold cursor-pointer hover:bg-[#D9F99D]">
+                      {uploadingKey === docKey
+                        ? 'Uploading...'
+                        : doc?.url
+                          ? 'Replace'
+                          : 'Upload'}
+                      <input
+                        type="file"
+                        accept="application/pdf,image/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void handleKycDocUpload(docKey, f);
+                        }}
+                      />
+                    </label>
                   </div>
                   <Select
                     value={doc?.verificationStatus || 'Not Uploaded'}
@@ -793,6 +1385,23 @@ export const DriverEditView: React.FC<DriverEditViewProps> = ({
                     ))}
                   </Select>
                 </div>
+                {doc?.verificationStatus === 'Rejected' && (
+                  <Input
+                    value={doc?.rejectionReason || ''}
+                    onChange={(e) => {
+                      const reason = e.target.value;
+                      setDocuments((prev) => ({
+                        ...prev,
+                        [docKey]: {
+                          ...prev[docKey],
+                          rejectionReason: reason,
+                        },
+                      }));
+                    }}
+                    placeholder="Rejection reason (shown to driver)"
+                    className="text-xs"
+                  />
+                )}
               </div>
             );
           })}

@@ -1,10 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   Banknote,
   BatteryCharging,
   Bike,
   Briefcase,
+  Check,
   CheckCircle2,
   CreditCard,
   Download,
@@ -21,6 +23,7 @@ import {
   Send,
   ShieldCheck,
   Trash2,
+  Unlink,
   User,
   UserPlus,
   Users,
@@ -30,6 +33,7 @@ import {
 import type {
   Battery,
   Charger,
+  ComponentAssignment,
   DepositSettings,
   DocumentVerificationStatus,
   Driver,
@@ -41,6 +45,18 @@ import type {
   ZoneRecord,
 } from '../../types';
 import { api } from '../../services/api';
+import {
+  getAssignableBatteriesForDriver,
+  getAssignableChargersForDriver,
+  getAssignableVehiclesForDriver,
+  resolveDriverAssignedAssets,
+} from '../../utils/assignments';
+import {
+  ALL_KYC_DOC_TYPES,
+  getKycApprovalProgress,
+  isDocUploaded,
+  isDriverKycApproved,
+} from '../../utils/kyc';
 import { formatReadableDate } from '../../utils/billing';
 import {
   ConfirmModal,
@@ -59,6 +75,7 @@ interface DriverManagementViewProps {
   vehicles: Vehicle[];
   batteries: Battery[];
   chargers: Charger[];
+  assignments?: ComponentAssignment[];
   zones?: ZoneRecord[];
   zoneAlerts?: ZoneOutAlertRecord[];
   onResolveZoneAlert?: (id: string) => Promise<void>;
@@ -112,6 +129,7 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
   vehicles,
   batteries,
   chargers,
+  assignments = [],
   zones = [],
   zoneAlerts = [],
   onResolveZoneAlert,
@@ -160,6 +178,11 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
   >(null);
   const [assetDraftId, setAssetDraftId] = useState('');
   const [assetBusy, setAssetBusy] = useState(false);
+  const [assetError, setAssetError] = useState<string | null>(null);
+  const [kycBusyKey, setKycBusyKey] = useState<string | null>(null);
+  const [kycActionError, setKycActionError] = useState<string | null>(null);
+  const [rejectingDocKey, setRejectingDocKey] = useState<DriverDocType | null>(null);
+  const [rejectReasonDraft, setRejectReasonDraft] = useState('');
   const [mapConnecting, setMapConnecting] = useState(false);
   const [mapDraftUrl, setMapDraftUrl] = useState('');
   const [mapBusy, setMapBusy] = useState(false);
@@ -198,6 +221,11 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
     setLastPaymentLinkUrl(selectedDriver?.razorpayPaymentLinkUrl || '');
     setEditingAsset(null);
     setAssetDraftId('');
+    setAssetError(null);
+    setKycBusyKey(null);
+    setKycActionError(null);
+    setRejectingDocKey(null);
+    setRejectReasonDraft('');
     setMapConnecting(false);
     setMapDraftUrl(selectedDriver?.liveMapUrl || '');
     setEditingZone(false);
@@ -378,9 +406,11 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
       <>
         <DriverEditView
           driver={selectedDriver}
+          drivers={drivers}
           vehicles={vehicles}
           batteries={batteries}
           chargers={chargers}
+          assignments={assignments}
           depositSettings={depositSettings}
           subscriptionPlans={subscriptionPlans}
           appStatuses={APP_STATUSES}
@@ -404,20 +434,201 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
   // DRIVER READ-ONLY DETAIL PAGE
   // ========================================================================
   if (viewMode === 'detail' && selectedDriver) {
-    const assignedVehicle = vehicles.find(
-      (v) => v.id === selectedDriver.assignedVehicleId
+    const {
+      vehicle: assignedVehicle,
+      batteries: assignedBatteries,
+      battery: assignedBattery,
+      batteryLinkedViaVehicle,
+      charger: assignedCharger,
+      chargerLinkedViaVehicle,
+    } = resolveDriverAssignedAssets(
+      selectedDriver,
+      vehicles,
+      batteries,
+      chargers,
+      assignments
     );
-    const assignedBattery = batteries.find(
-      (b) => b.id === selectedDriver.assignedBatteryId
+    const assignableVehicles = getAssignableVehiclesForDriver(
+      selectedDriver,
+      drivers,
+      vehicles
     );
-    const assignedCharger = chargers.find(
-      (c) => c.id === selectedDriver.assignedChargerId
+    const assignableBatteries = getAssignableBatteriesForDriver(
+      selectedDriver,
+      drivers,
+      batteries,
+      assignments
     );
+    const assignableChargers = getAssignableChargersForDriver(
+      selectedDriver,
+      drivers,
+      chargers,
+      assignments
+    );
+
+    const removeBatteryFromDriver = async (batteryId: string) => {
+      setAssetBusy(true);
+      setAssetError(null);
+      try {
+        if (selectedDriver.assignedVehicleId) {
+          const activeVehBat = assignments.find(
+            (a) =>
+              a.componentType === 'battery' &&
+              a.componentId === batteryId &&
+              a.vehicleId === selectedDriver.assignedVehicleId &&
+              a.assignmentStatus === 'Active'
+          );
+          if (activeVehBat) {
+            await api.removeComponent({
+              componentType: 'battery',
+              componentId: batteryId,
+              vehicleId: selectedDriver.assignedVehicleId,
+            });
+          }
+        }
+        if (selectedDriver.assignedBatteryId === batteryId || !selectedDriver.assignedBatteryId) {
+          await api.updateDriver(selectedDriver.id, { assignedBatteryId: null });
+        }
+        setEditingAsset(null);
+        setSavedBanner('Assigned battery removed.');
+        await onRefresh();
+      } catch (err) {
+        setAssetError(err instanceof Error ? err.message : 'Failed to remove battery');
+      } finally {
+        setAssetBusy(false);
+      }
+    };
+
+    const removeChargerFromDriver = async (chargerId: string) => {
+      setAssetBusy(true);
+      setAssetError(null);
+      try {
+        if (selectedDriver.assignedVehicleId) {
+          const activeVehChg = assignments.find(
+            (a) =>
+              a.componentType === 'charger' &&
+              a.componentId === chargerId &&
+              a.vehicleId === selectedDriver.assignedVehicleId &&
+              a.assignmentStatus === 'Active'
+          );
+          if (activeVehChg) {
+            await api.removeComponent({
+              componentType: 'charger',
+              componentId: chargerId,
+              vehicleId: selectedDriver.assignedVehicleId,
+            });
+          }
+        }
+        if (selectedDriver.assignedChargerId === chargerId || !selectedDriver.assignedChargerId) {
+          await api.updateDriver(selectedDriver.id, { assignedChargerId: null });
+        }
+        setEditingAsset(null);
+        setSavedBanner('Assigned charger removed.');
+        await onRefresh();
+      } catch (err) {
+        setAssetError(err instanceof Error ? err.message : 'Failed to remove charger');
+      } finally {
+        setAssetBusy(false);
+      }
+    };
+
+    const removeVehicleFromDriver = async () => {
+      setAssetBusy(true);
+      setAssetError(null);
+      try {
+        await api.updateDriver(selectedDriver.id, { assignedVehicleId: null });
+        setEditingAsset(null);
+        setSavedBanner('Assigned vehicle removed.');
+        await onRefresh();
+      } catch (err) {
+        setAssetError(err instanceof Error ? err.message : 'Failed to remove vehicle');
+      } finally {
+        setAssetBusy(false);
+      }
+    };
     const depStatus = selectedDriver.depositStatus || 'Pending';
     const depAmt = Number(
       selectedDriver.depositAmountInr ?? depositSettings.fixedAmountInr ?? 5000
     );
     const sub = selectedDriver.subscription || null;
+    const kycProgress = getKycApprovalProgress(selectedDriver);
+    const kycApproved = kycProgress.allApproved;
+
+    const handleUpdateKycDocs = async (
+      busyKey: string,
+      nextDocs: Driver['documents'],
+      singleDocLabel?: string
+    ) => {
+      setKycBusyKey(busyKey);
+      setKycActionError(null);
+      try {
+        const wasApproved = isDriverKycApproved(selectedDriver);
+        const nextProgress = getKycApprovalProgress({
+          ...selectedDriver,
+          documents: nextDocs,
+        });
+        let nextAppStatus = selectedDriver.applicationStatus;
+        if (nextProgress.allApproved) {
+          nextAppStatus = selectedDriver.assignedVehicleId
+            ? 'Active'
+            : 'Vehicle Assignment Pending';
+        } else if (
+          selectedDriver.applicationStatus === 'Registration Completed' ||
+          selectedDriver.applicationStatus === 'Vehicle Assignment Pending' ||
+          selectedDriver.applicationStatus === 'Admin Approval Pending'
+        ) {
+          nextAppStatus = 'Documents Verification Pending';
+        }
+
+        await api.updateDriver(selectedDriver.id, {
+          documents: nextDocs,
+          applicationStatus: nextAppStatus,
+        });
+
+        let bannerMsg = singleDocLabel
+          ? `${singleDocLabel} status updated.`
+          : 'KYC documents updated.';
+
+        if (!wasApproved && nextProgress.allApproved) {
+          try {
+            const emailRes = await api.sendKycApprovedEmails(selectedDriver.id, {
+              driverName: selectedDriver.fullName,
+              driverEmail: selectedDriver.email || '',
+              driverPhone: selectedDriver.mobileNumber,
+              slickDriverId: selectedDriver.slickDriverId,
+              applicationId: selectedDriver.applicationId,
+              depositStatus: depStatus,
+              depositAmountInr: depAmt,
+            });
+            bannerMsg = `All required KYC documents approved! Status changed to "${nextAppStatus}". ${emailRes.message}`;
+            if (emailRes.warnings && emailRes.warnings.length > 0) {
+              setKycActionError(`Email notice: ${emailRes.warnings.join('; ')}`);
+            }
+          } catch (emailErr) {
+            bannerMsg = `All required KYC documents approved! Status changed to "${nextAppStatus}".`;
+            setKycActionError(
+              emailErr instanceof Error
+                ? `Documents approved, but failed to send email: ${emailErr.message}`
+                : 'Documents approved, but failed to send email.'
+            );
+          }
+        } else if (nextProgress.allApproved) {
+          bannerMsg = `All required KYC documents approved! Status: "${nextAppStatus}".`;
+        }
+
+        setRejectingDocKey(null);
+        setRejectReasonDraft('');
+        setSavedBanner(bannerMsg);
+        await onRefresh();
+      } catch (err) {
+        setKycActionError(
+          err instanceof Error ? err.message : 'Failed to update document status'
+        );
+      } finally {
+        setKycBusyKey(null);
+      }
+    };
+
     const companyLabel =
       selectedDriver.deliveryCompany === 'Other'
         ? selectedDriver.otherCompanyName || '—'
@@ -442,7 +653,12 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
         icon: <Wallet className="w-4 h-4" />,
         dot: depStatus === 'Pending',
       },
-      { key: 'profile', label: 'Profile & KYC', icon: <ShieldCheck className="w-4 h-4" /> },
+      {
+        key: 'profile',
+        label: 'Profile & KYC',
+        icon: <ShieldCheck className="w-4 h-4" />,
+        dot: !kycApproved,
+      },
     ];
 
     return (
@@ -657,14 +873,51 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
         {/* ================================================================ */}
         {detailTab === 'vehicle' && (
           <div className="space-y-4">
+            {!kycApproved && (
+              <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="text-xs text-amber-900">
+                    <p className="font-bold">
+                      KYC Document Approval Required Before Fleet Assignment
+                    </p>
+                    <p className="text-amber-800 mt-0.5">
+                      {kycProgress.verifiedCount} of {kycProgress.requiredCount} required KYC documents are verified. Approve all uploaded documents first to assign a vehicle, battery, or charger.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDetailTab('profile')}
+                  className="px-3.5 py-2 rounded-xl bg-amber-900 hover:bg-amber-950 text-white text-xs font-bold shrink-0"
+                >
+                  Review &amp; Approve KYC →
+                </button>
+              </div>
+            )}
+            {assetError && (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-semibold text-red-700 flex items-center justify-between">
+                <span>{assetError}</span>
+                <button
+                  type="button"
+                  onClick={() => setAssetError(null)}
+                  className="text-red-500 hover:text-red-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               {/* Assigned Vehicle Card */}
               <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs flex flex-col justify-between gap-3">
-                <div className="space-y-2">
+                <div className="space-y-2.5">
                   <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold uppercase tracking-wide text-slate-400">
-                      Assigned Vehicle
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wide text-slate-400">
+                        Assigned Vehicle
+                      </span>
+                      {assignedVehicle && <StatusBadge status={assignedVehicle.status} />}
+                    </div>
                     <div className="w-8 h-8 rounded-xl bg-[#ECFCCB] text-[#3F6212] flex items-center justify-center">
                       <Bike className="w-4 h-4" />
                     </div>
@@ -676,23 +929,32 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                         onChange={(e) => setAssetDraftId(e.target.value)}
                       >
                         <option value="">Unassigned</option>
-                        {vehicles.map((v) => (
+                        {assignableVehicles.map((v) => (
                           <option key={v.id} value={v.id}>
                             {v.slickVehicleId} — {v.registrationNumber} ({v.brand} {v.model})
                           </option>
                         ))}
                       </Select>
+                      {assignableVehicles.length === 0 && (
+                        <p className="text-[11px] text-amber-700">
+                          No unassigned vehicles available.
+                        </p>
+                      )}
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
                           disabled={assetBusy}
                           onClick={async () => {
+                            if (!assetDraftId) {
+                              await removeVehicleFromDriver();
+                              return;
+                            }
                             setAssetBusy(true);
+                            setAssetError(null);
                             try {
                               await api.updateDriver(selectedDriver.id, {
-                                assignedVehicleId: assetDraftId || undefined,
+                                assignedVehicleId: assetDraftId,
                                 applicationStatus:
-                                  assetDraftId &&
                                   selectedDriver.applicationStatus ===
                                     'Vehicle Assignment Pending'
                                     ? 'Active'
@@ -701,6 +963,10 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                               setEditingAsset(null);
                               setSavedBanner('Assigned vehicle updated.');
                               await onRefresh();
+                            } catch (err) {
+                              setAssetError(
+                                err instanceof Error ? err.message : 'Failed to update vehicle'
+                              );
                             } finally {
                               setAssetBusy(false);
                             }
@@ -720,21 +986,58 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                       </div>
                     </div>
                   ) : assignedVehicle ? (
-                    <>
-                      <p className="text-base font-extrabold text-slate-950">
-                        {assignedVehicle.slickVehicleId}
-                      </p>
-                      <p className="text-xs font-semibold text-slate-700">
-                        {assignedVehicle.brand} {assignedVehicle.model}
-                        {assignedVehicle.variant ? ` ${assignedVehicle.variant}` : ''}
-                      </p>
-                      <p className="text-xs text-slate-500">
-                        Reg:{' '}
-                        <span className="font-mono font-bold text-slate-800">
-                          {assignedVehicle.registrationNumber}
-                        </span>
-                      </p>
-                    </>
+                    <div className="space-y-2">
+                      <div>
+                        <p className="text-base font-extrabold text-slate-950">
+                          {assignedVehicle.slickVehicleId}
+                        </p>
+                        <p className="text-xs font-semibold text-slate-700">
+                          {assignedVehicle.brand} {assignedVehicle.model}
+                          {assignedVehicle.variant ? ` ${assignedVehicle.variant}` : ''}
+                        </p>
+                      </div>
+                      <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 rounded-xl bg-slate-50 p-3 text-[11px]">
+                        <div>
+                          <dt className="text-slate-400">Registration</dt>
+                          <dd className="font-mono font-bold text-slate-900">
+                            {assignedVehicle.registrationNumber}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-400">Year / Colour</dt>
+                          <dd className="font-medium text-slate-800">
+                            {assignedVehicle.manufacturingYear}
+                            {assignedVehicle.colour ? ` • ${assignedVehicle.colour}` : ''}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-400">Chassis No.</dt>
+                          <dd className="font-mono text-slate-700 truncate" title={assignedVehicle.chassisNumber}>
+                            {assignedVehicle.chassisNumber || '—'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-400">Engine No.</dt>
+                          <dd className="font-mono text-slate-700 truncate" title={assignedVehicle.engineNumber}>
+                            {assignedVehicle.engineNumber || '—'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-400">Fuel / Odometer</dt>
+                          <dd className="text-slate-800 font-medium">
+                            {assignedVehicle.fuelType} •{' '}
+                            {assignedVehicle.currentOdometerKm.toLocaleString('en-IN')} km
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-400">GPS / Insurance</dt>
+                          <dd className="text-slate-800 font-medium">
+                            {assignedVehicle.isGpsInstalled ? 'GPS On' : 'No GPS'} •{' '}
+                            {assignedVehicle.hasInsurance ? 'Insured' : 'Uninsured'}
+                          </dd>
+                        </div>
+                      </dl>
+                    </div>
                   ) : (
                     <p className="text-xs font-medium text-slate-400 pt-1">
                       No vehicle assigned yet.
@@ -743,30 +1046,56 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                 </div>
 
                 {editingAsset !== 'vehicle' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAssetDraftId(selectedDriver.assignedVehicleId || '');
-                      setEditingAsset('vehicle');
-                    }}
-                    className={`w-full py-2 px-3 rounded-xl text-xs font-bold transition-colors ${
-                      assignedVehicle
-                        ? 'border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-900'
-                        : 'bg-[#C8F23A] hover:bg-[#bef024] text-slate-950'
-                    }`}
-                  >
-                    {assignedVehicle ? 'Change Vehicle' : '+ Assign Vehicle'}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={assetBusy || !kycApproved}
+                      onClick={() => {
+                        setAssetError(null);
+                        setAssetDraftId(selectedDriver.assignedVehicleId || '');
+                        setEditingAsset('vehicle');
+                      }}
+                      title={!kycApproved ? 'Approve all required KYC documents first' : undefined}
+                      className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                        assignedVehicle
+                          ? 'border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-900'
+                          : 'bg-[#C8F23A] hover:bg-[#bef024] text-slate-950'
+                      }`}
+                    >
+                      {!kycApproved
+                        ? 'Approve KYC to Assign'
+                        : assignedVehicle
+                          ? 'Change Vehicle'
+                          : '+ Assign Vehicle'}
+                    </button>
+                    {assignedVehicle && (
+                      <button
+                        type="button"
+                        disabled={assetBusy}
+                        onClick={() => void removeVehicleFromDriver()}
+                        className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border border-red-200 bg-red-50 text-red-700 text-xs font-bold hover:bg-red-100 disabled:opacity-50"
+                        title="Remove vehicle without assigning a new one"
+                      >
+                        <Unlink className="w-3.5 h-3.5" />
+                        Remove
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
 
               {/* Assigned Battery Card */}
               <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs flex flex-col justify-between gap-3">
-                <div className="space-y-2">
+                <div className="space-y-2.5">
                   <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold uppercase tracking-wide text-slate-400">
-                      Assigned Battery (BMS)
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wide text-slate-400">
+                        {assignedBatteries.length > 1
+                          ? `Assigned Batteries (${assignedBatteries.length})`
+                          : 'Assigned Battery (BMS)'}
+                      </span>
+                      {assignedBattery && <StatusBadge status={assignedBattery.status} />}
+                    </div>
                     <div className="w-8 h-8 rounded-xl bg-[#ECFCCB] text-[#3F6212] flex items-center justify-center">
                       <BatteryCharging className="w-4 h-4" />
                     </div>
@@ -778,26 +1107,44 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                         onChange={(e) => setAssetDraftId(e.target.value)}
                       >
                         <option value="">Unassigned</option>
-                        {batteries.map((b) => (
+                        {assignableBatteries.map((b) => (
                           <option key={b.id} value={b.id}>
                             {b.slickBatteryId} — {b.serialNumber}{' '}
                             {b.bmsMacAddress ? `[${b.bmsMacAddress}]` : ''}
                           </option>
                         ))}
                       </Select>
+                      {assignableBatteries.length === 0 && (
+                        <p className="text-[11px] text-amber-700">
+                          No unassigned batteries available.
+                        </p>
+                      )}
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
                           disabled={assetBusy}
                           onClick={async () => {
+                            if (!assetDraftId) {
+                              if (assignedBattery) {
+                                await removeBatteryFromDriver(assignedBattery.id);
+                              } else {
+                                setEditingAsset(null);
+                              }
+                              return;
+                            }
                             setAssetBusy(true);
+                            setAssetError(null);
                             try {
                               await api.updateDriver(selectedDriver.id, {
-                                assignedBatteryId: assetDraftId || undefined,
+                                assignedBatteryId: assetDraftId,
                               });
                               setEditingAsset(null);
                               setSavedBanner('Assigned battery updated.');
                               await onRefresh();
+                            } catch (err) {
+                              setAssetError(
+                                err instanceof Error ? err.message : 'Failed to update battery'
+                              );
                             } finally {
                               setAssetBusy(false);
                             }
@@ -816,18 +1163,68 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                         </button>
                       </div>
                     </div>
-                  ) : assignedBattery ? (
-                    <>
-                      <p className="text-base font-extrabold text-slate-950">
-                        {assignedBattery.slickBatteryId}
-                      </p>
-                      <p className="text-xs font-mono font-bold text-[#3F6212]">
-                        {assignedBattery.bmsMacAddress || 'No BLE MAC'}
-                      </p>
-                      <p className="text-xs text-slate-500">
-                        SN: {assignedBattery.serialNumber}
-                      </p>
-                    </>
+                  ) : assignedBatteries.length > 0 ? (
+                    <div className="space-y-2.5">
+                      {assignedBatteries.map((bat) => (
+                        <div
+                          key={bat.id}
+                          className="rounded-xl bg-slate-50 p-3 space-y-2 border border-slate-100"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <p className="text-sm font-extrabold text-slate-950">
+                                {bat.slickBatteryId}
+                              </p>
+                              <p className="text-xs font-semibold text-slate-700">
+                                {bat.brand} {bat.model}
+                              </p>
+                            </div>
+                            {assignedBatteries.length > 1 && (
+                              <button
+                                type="button"
+                                disabled={assetBusy}
+                                onClick={() => void removeBatteryFromDriver(bat.id)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-red-200 bg-red-50 text-red-700 text-[11px] font-bold hover:bg-red-100 disabled:opacity-50"
+                              >
+                                <Unlink className="w-3 h-3" />
+                                Remove
+                              </button>
+                            )}
+                          </div>
+                          <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px]">
+                            <div>
+                              <dt className="text-slate-400">Serial Number</dt>
+                              <dd className="font-mono font-semibold text-slate-800">
+                                {bat.serialNumber}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt className="text-slate-400">BLE MAC (BMS)</dt>
+                              <dd className="font-mono font-bold text-[#3F6212] truncate" title={bat.bmsMacAddress}>
+                                {bat.bmsMacAddress || 'No BLE MAC'}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt className="text-slate-400">Voltage / Capacity</dt>
+                              <dd className="text-slate-800 font-medium">
+                                {bat.voltage || '—'} / {bat.capacityAh ? `${bat.capacityAh} Ah` : '—'}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt className="text-slate-400">Chemistry</dt>
+                              <dd className="text-slate-800 font-medium">
+                                {bat.chemistry || '—'}
+                              </dd>
+                            </div>
+                          </dl>
+                          {batteryLinkedViaVehicle && bat.id === assignedBattery?.id && (
+                            <p className="text-[10px] font-semibold text-[#3F6212]">
+                              Linked via assigned vehicle ({assignedVehicle?.slickVehicleId})
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
                   ) : (
                     <p className="text-xs font-medium text-slate-400 pt-1">
                       No battery assigned yet.
@@ -836,30 +1233,56 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                 </div>
 
                 {editingAsset !== 'battery' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAssetDraftId(selectedDriver.assignedBatteryId || '');
-                      setEditingAsset('battery');
-                    }}
-                    className={`w-full py-2 px-3 rounded-xl text-xs font-bold transition-colors ${
-                      assignedBattery
-                        ? 'border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-900'
-                        : 'bg-[#C8F23A] hover:bg-[#bef024] text-slate-950'
-                    }`}
-                  >
-                    {assignedBattery ? 'Change Battery' : '+ Assign Battery'}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={assetBusy || !kycApproved}
+                      onClick={() => {
+                        setAssetError(null);
+                        setAssetDraftId(
+                          selectedDriver.assignedBatteryId || assignedBattery?.id || ''
+                        );
+                        setEditingAsset('battery');
+                      }}
+                      title={!kycApproved ? 'Approve all required KYC documents first' : undefined}
+                      className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                        assignedBattery
+                          ? 'border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-900'
+                          : 'bg-[#C8F23A] hover:bg-[#bef024] text-slate-950'
+                      }`}
+                    >
+                      {!kycApproved
+                        ? 'Approve KYC to Assign'
+                        : assignedBattery
+                          ? 'Change Battery'
+                          : '+ Assign Battery'}
+                    </button>
+                    {assignedBattery && (
+                      <button
+                        type="button"
+                        disabled={assetBusy}
+                        onClick={() => void removeBatteryFromDriver(assignedBattery.id)}
+                        className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border border-red-200 bg-red-50 text-red-700 text-xs font-bold hover:bg-red-100 disabled:opacity-50"
+                        title="Remove battery without assigning a new one"
+                      >
+                        <Unlink className="w-3.5 h-3.5" />
+                        Remove
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
 
               {/* Assigned Charger Card */}
               <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs flex flex-col justify-between gap-3">
-                <div className="space-y-2">
+                <div className="space-y-2.5">
                   <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold uppercase tracking-wide text-slate-400">
-                      Assigned Charger
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wide text-slate-400">
+                        Assigned Charger
+                      </span>
+                      {assignedCharger && <StatusBadge status={assignedCharger.status} />}
+                    </div>
                     <div className="w-8 h-8 rounded-xl bg-[#ECFCCB] text-[#3F6212] flex items-center justify-center">
                       <PlugZap className="w-4 h-4" />
                     </div>
@@ -871,25 +1294,43 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                         onChange={(e) => setAssetDraftId(e.target.value)}
                       >
                         <option value="">Unassigned</option>
-                        {chargers.map((c) => (
+                        {assignableChargers.map((c) => (
                           <option key={c.id} value={c.id}>
                             {c.slickChargerId} — {c.serialNumber}
                           </option>
                         ))}
                       </Select>
+                      {assignableChargers.length === 0 && (
+                        <p className="text-[11px] text-amber-700">
+                          No unassigned chargers available.
+                        </p>
+                      )}
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
                           disabled={assetBusy}
                           onClick={async () => {
+                            if (!assetDraftId) {
+                              if (assignedCharger) {
+                                await removeChargerFromDriver(assignedCharger.id);
+                              } else {
+                                setEditingAsset(null);
+                              }
+                              return;
+                            }
                             setAssetBusy(true);
+                            setAssetError(null);
                             try {
                               await api.updateDriver(selectedDriver.id, {
-                                assignedChargerId: assetDraftId || undefined,
+                                assignedChargerId: assetDraftId,
                               });
                               setEditingAsset(null);
                               setSavedBanner('Assigned charger updated.');
                               await onRefresh();
+                            } catch (err) {
+                              setAssetError(
+                                err instanceof Error ? err.message : 'Failed to update charger'
+                              );
                             } finally {
                               setAssetBusy(false);
                             }
@@ -909,18 +1350,48 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                       </div>
                     </div>
                   ) : assignedCharger ? (
-                    <>
-                      <p className="text-base font-extrabold text-slate-950">
-                        {assignedCharger.slickChargerId}
-                      </p>
-                      <p className="text-xs font-semibold text-slate-700">
-                        {assignedCharger.brand || 'Slick'}{' '}
-                        {assignedCharger.model || 'Charger'}
-                      </p>
-                      <p className="text-xs text-slate-500">
-                        SN: {assignedCharger.serialNumber}
-                      </p>
-                    </>
+                    <div className="space-y-2">
+                      <div>
+                        <p className="text-base font-extrabold text-slate-950">
+                          {assignedCharger.slickChargerId}
+                        </p>
+                        <p className="text-xs font-semibold text-slate-700">
+                          {assignedCharger.brand || 'Slick'}{' '}
+                          {assignedCharger.model || 'Charger'}
+                        </p>
+                      </div>
+                      <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 rounded-xl bg-slate-50 p-3 text-[11px]">
+                        <div>
+                          <dt className="text-slate-400">Serial Number</dt>
+                          <dd className="font-mono font-semibold text-slate-800">
+                            {assignedCharger.serialNumber}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-400">Wattage</dt>
+                          <dd className="text-slate-800 font-medium">
+                            {assignedCharger.wattage || '—'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-400">Output Voltage</dt>
+                          <dd className="text-slate-800 font-medium">
+                            {assignedCharger.outputVoltage || '—'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-400">Output Current</dt>
+                          <dd className="text-slate-800 font-medium">
+                            {assignedCharger.outputCurrent || '—'}
+                          </dd>
+                        </div>
+                      </dl>
+                      {chargerLinkedViaVehicle && (
+                        <p className="text-[10px] font-semibold text-[#3F6212]">
+                          Linked via assigned vehicle ({assignedVehicle?.slickVehicleId})
+                        </p>
+                      )}
+                    </div>
                   ) : (
                     <p className="text-xs font-medium text-slate-400 pt-1">
                       No charger assigned yet.
@@ -929,20 +1400,43 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                 </div>
 
                 {editingAsset !== 'charger' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAssetDraftId(selectedDriver.assignedChargerId || '');
-                      setEditingAsset('charger');
-                    }}
-                    className={`w-full py-2 px-3 rounded-xl text-xs font-bold transition-colors ${
-                      assignedCharger
-                        ? 'border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-900'
-                        : 'bg-[#C8F23A] hover:bg-[#bef024] text-slate-950'
-                    }`}
-                  >
-                    {assignedCharger ? 'Change Charger' : '+ Assign Charger'}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={assetBusy || !kycApproved}
+                      onClick={() => {
+                        setAssetError(null);
+                        setAssetDraftId(
+                          selectedDriver.assignedChargerId || assignedCharger?.id || ''
+                        );
+                        setEditingAsset('charger');
+                      }}
+                      title={!kycApproved ? 'Approve all required KYC documents first' : undefined}
+                      className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                        assignedCharger
+                          ? 'border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-900'
+                          : 'bg-[#C8F23A] hover:bg-[#bef024] text-slate-950'
+                      }`}
+                    >
+                      {!kycApproved
+                        ? 'Approve KYC to Assign'
+                        : assignedCharger
+                          ? 'Change Charger'
+                          : '+ Assign Charger'}
+                    </button>
+                    {assignedCharger && (
+                      <button
+                        type="button"
+                        disabled={assetBusy}
+                        onClick={() => void removeChargerFromDriver(assignedCharger.id)}
+                        className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border border-red-200 bg-red-50 text-red-700 text-xs font-bold hover:bg-red-100 disabled:opacity-50"
+                        title="Remove charger without assigning a new one"
+                      >
+                        <Unlink className="w-3.5 h-3.5" />
+                        Remove
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -1702,6 +2196,7 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
         {detailTab === 'profile' && (
           <div className="space-y-4">
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Step 1: Personal & Address Information */}
               <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-3.5">
                 <div className="flex items-center gap-2">
                   <User className="w-4 h-4 text-[#3F6212]" />
@@ -1710,6 +2205,7 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                   </h3>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <ReadField label="Full Name" value={selectedDriver.fullName || '—'} />
                   <ReadField
                     label="Mobile (+91)"
                     value={
@@ -1737,129 +2233,417 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                     value={selectedDriver.alternateMobile || '—'}
                   />
                   <ReadField
-                    label="DOB / Gender"
-                    value={`${formatDate(selectedDriver.dateOfBirth)} • ${
-                      selectedDriver.gender || '—'
-                    }`}
+                    label="Date of Birth"
+                    value={selectedDriver.dateOfBirth ? formatDate(selectedDriver.dateOfBirth) : '—'}
+                  />
+                  <ReadField
+                    label="Gender"
+                    value={selectedDriver.gender || '—'}
                   />
                   <div className="sm:col-span-2">
                     <ReadField
                       label="Residential Address"
-                      value={`${selectedDriver.residentialAddress || '—'} (${
-                        selectedDriver.city || '—'
-                      }, ${selectedDriver.state || '—'} ${
-                        selectedDriver.pinCode || ''
-                      })`}
+                      value={selectedDriver.residentialAddress || '—'}
                     />
                   </div>
+                  <ReadField label="PIN Code" value={selectedDriver.pinCode || '—'} />
+                  <ReadField
+                    label="City / State"
+                    value={`${selectedDriver.city || '—'}, ${selectedDriver.state || '—'}`}
+                  />
+                  <ReadField
+                    label="Emergency Contact Name"
+                    value={selectedDriver.emergencyContactName || '—'}
+                  />
+                  <ReadField
+                    label="Emergency Contact Number"
+                    value={selectedDriver.emergencyContactNumber || '—'}
+                  />
+                </div>
+              </div>
+
+              {/* Step 2: Employment Information */}
+              <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-3.5">
+                <div className="flex items-center gap-2">
+                  <Briefcase className="w-4 h-4 text-[#3F6212]" />
+                  <h3 className="text-sm font-bold text-slate-950">
+                    Employment Information
+                  </h3>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <ReadField
+                    label="Currently Working"
+                    value={selectedDriver.currentlyWorking || '—'}
+                  />
+                  <ReadField
+                    label="Delivery Company"
+                    value={
+                      selectedDriver.deliveryCompany === 'Other'
+                        ? `Other (${selectedDriver.otherCompanyName || '—'})`
+                        : selectedDriver.deliveryCompany || '—'
+                    }
+                  />
+                  <ReadField
+                    label="Employee / Partner ID"
+                    value={selectedDriver.employeePartnerId || '—'}
+                  />
+                  <ReadField
+                    label="Employment Type"
+                    value={selectedDriver.employmentType || '—'}
+                  />
+                  <ReadField
+                    label="Job Role"
+                    value={selectedDriver.jobRole || '—'}
+                  />
+                  <ReadField
+                    label="Working Since"
+                    value={selectedDriver.workingSince || '—'}
+                  />
                   <div className="sm:col-span-2">
                     <ReadField
-                      label="Emergency Contact"
-                      value={`${selectedDriver.emergencyContactName || '—'} (${
-                        selectedDriver.emergencyContactNumber || '—'
-                      })`}
+                      label="Total Delivery Experience"
+                      value={selectedDriver.totalDeliveryExperience || '—'}
                     />
                   </div>
                 </div>
               </div>
 
+              {/* Step 3: Working Location Details */}
               <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-3.5">
                 <div className="flex items-center gap-2">
-                  <Briefcase className="w-4 h-4 text-[#3F6212]" />
+                  <MapPin className="w-4 h-4 text-[#3F6212]" />
                   <h3 className="text-sm font-bold text-slate-950">
-                    Employment, Location &amp; Delivery Work
+                    Working Location Details
                   </h3>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <ReadField
-                    label="Delivery Company"
-                    value={companyLabel}
+                    label="Working PIN Code"
+                    value={selectedDriver.workingPinCode || '—'}
                   />
                   <ReadField
-                    label="Partner ID / Role"
-                    value={`${selectedDriver.employeePartnerId || '—'} • ${
-                      selectedDriver.jobRole || '—'
-                    }`}
+                    label="Working City / State"
+                    value={`${selectedDriver.workingCity || '—'}, ${selectedDriver.workingState || '—'}`}
+                  />
+                  <ReadField
+                    label="Company / Delivery Hub Name"
+                    value={selectedDriver.hubName || '—'}
+                  />
+                  <ReadField
+                    label="Hub / Branch ID"
+                    value={selectedDriver.hubBranchId || '—'}
+                  />
+                  <ReadField
+                    label="Hub Contact Number"
+                    value={selectedDriver.hubContactNumber || '—'}
+                  />
+                  <ReadField
+                    label="Working Area / Locality"
+                    value={selectedDriver.workingAreaLocality || '—'}
                   />
                   <div className="sm:col-span-2">
                     <ReadField
-                      label="Working Hub"
-                      value={`${selectedDriver.hubName || '—'} (${
-                        selectedDriver.workingCity || '—'
-                      }, ${selectedDriver.workingState || '—'})`}
+                      label="Hub Address"
+                      value={selectedDriver.hubAddress || '—'}
                     />
                   </div>
+                  <div className="sm:col-span-2">
+                    <ReadField
+                      label="Preferred Delivery Area"
+                      value={selectedDriver.preferredDeliveryArea || '—'}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Step 4 & 5: Delivery Work & Driving Details */}
+              <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-3.5">
+                <div className="flex items-center gap-2">
+                  <Bike className="w-4 h-4 text-[#3F6212]" />
+                  <h3 className="text-sm font-bold text-slate-950">
+                    Delivery Work &amp; Driving Details
+                  </h3>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <ReadField
-                    label="Work Type / Shift"
-                    value={`${selectedDriver.deliveryWorkType || '—'} • ${
-                      selectedDriver.preferredShift || '—'
+                    label="Delivery Work Type"
+                    value={selectedDriver.deliveryWorkType || '—'}
+                  />
+                  <ReadField
+                    label="Preferred Working Shift"
+                    value={selectedDriver.preferredShift || '—'}
+                  />
+                  <ReadField
+                    label="Avg Daily Riding Distance"
+                    value={
+                      selectedDriver.avgDailyDistanceKm !== '' &&
+                      selectedDriver.avgDailyDistanceKm !== undefined
+                        ? `${selectedDriver.avgDailyDistanceKm} km/day`
+                        : '—'
+                    }
+                  />
+                  <ReadField
+                    label="Avg Working Hours / Days"
+                    value={`${
+                      selectedDriver.avgWorkingHours !== '' &&
+                      selectedDriver.avgWorkingHours !== undefined
+                        ? `${selectedDriver.avgWorkingHours} hrs/day`
+                        : '—'
+                    } • ${
+                      selectedDriver.workingDaysPerWeek !== '' &&
+                      selectedDriver.workingDaysPerWeek !== undefined
+                        ? `${selectedDriver.workingDaysPerWeek} days/wk`
+                        : '—'
                     }`}
                   />
                   <ReadField
-                    label="Driving Licence"
-                    value={`${
-                      selectedDriver.hasValidDl
-                        ? selectedDriver.dlNumber || 'Valid DL'
-                        : 'No Valid DL'
-                    } • ${selectedDriver.currentVehicleType || '—'}`}
+                    label="Driving Experience"
+                    value={selectedDriver.drivingExperience || '—'}
                   />
+                  <ReadField
+                    label="Current Vehicle Type"
+                    value={selectedDriver.currentVehicleType || '—'}
+                  />
+                  <ReadField
+                    label="Valid Driving Licence"
+                    value={
+                      selectedDriver.hasValidDl
+                        ? `Yes • ${selectedDriver.dlNumber || 'Number not entered'}`
+                        : 'No Valid DL'
+                    }
+                  />
+                  <ReadField
+                    label="Licence Expiry Date"
+                    value={
+                      selectedDriver.hasValidDl && selectedDriver.dlExpiryDate
+                        ? formatDate(selectedDriver.dlExpiryDate)
+                        : '—'
+                    }
+                  />
+                  <div className="sm:col-span-2">
+                    <ReadField
+                      label="Terms & Privacy Consent"
+                      value={`Terms: ${selectedDriver.acceptedTerms ? 'Accepted ✓' : 'Pending'} • Privacy: ${
+                        selectedDriver.acceptedPrivacy ? 'Accepted ✓' : 'Pending'
+                      }`}
+                    />
+                  </div>
                 </div>
               </div>
             </div>
 
             <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5 space-y-4">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-[#3F6212]" />
-                <h3 className="text-sm font-bold text-slate-950">
-                  KYC &amp; Document Verification
-                </h3>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <ShieldCheck className="w-4 h-4 text-[#3F6212]" />
+                  <h3 className="text-sm font-bold text-slate-950">
+                    KYC &amp; Document Verification
+                  </h3>
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                      kycApproved
+                        ? 'bg-emerald-100 text-emerald-700'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {kycApproved
+                      ? 'All Required Documents Approved ✓'
+                      : `${kycProgress.verifiedCount} / ${kycProgress.requiredCount} Required Verified`}
+                  </span>
+                </div>
+
+                {ALL_KYC_DOC_TYPES.some((k) => {
+                  const d = selectedDriver.documents?.[k];
+                  return isDocUploaded(d) && d?.verificationStatus !== 'Verified';
+                }) && (
+                  <button
+                    type="button"
+                    disabled={kycBusyKey !== null}
+                    onClick={() => {
+                      const nextDocs = { ...selectedDriver.documents };
+                      for (const k of ALL_KYC_DOC_TYPES) {
+                        const d = nextDocs[k];
+                        if (isDocUploaded(d)) {
+                          nextDocs[k] = {
+                            ...d,
+                            verificationStatus: 'Verified',
+                            rejectionReason: undefined,
+                          };
+                        }
+                      }
+                      void handleUpdateKycDocs('all', nextDocs);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold disabled:opacity-50 shrink-0"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    {kycBusyKey === 'all' ? 'Approving...' : 'Approve All Uploaded'}
+                  </button>
+                )}
               </div>
+
+              {kycActionError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-semibold text-red-700">
+                  {kycActionError}
+                </div>
+              )}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {(Object.keys(DOC_LABELS) as DriverDocType[]).map((docKey) => {
                   const doc = selectedDriver.documents?.[docKey];
+                  const uploaded = isDocUploaded(doc);
+                  const isRequired = kycProgress.requiredKeys.includes(docKey);
+                  const isVerified = doc?.verificationStatus === 'Verified';
+                  const isRejected = doc?.verificationStatus === 'Rejected';
+                  const isRejectingThis = rejectingDocKey === docKey;
+                  const busyThis = kycBusyKey === docKey || kycBusyKey === 'all';
+
                   return (
                     <div
                       key={docKey}
-                      className="rounded-xl bg-slate-50 p-4 flex items-center justify-between gap-3"
+                      className="rounded-xl border border-slate-200/70 bg-slate-50 p-4 space-y-2.5"
                     >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <p className="text-sm font-semibold text-slate-950">
-                            {DOC_LABELS[docKey]}
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <p className="text-sm font-semibold text-slate-950">
+                              {DOC_LABELS[docKey]}
+                            </p>
+                            {isRequired && (
+                              <span className="text-[10px] font-bold uppercase tracking-wide text-slate-400">
+                                Required
+                              </span>
+                            )}
+                            <StatusBadge
+                              status={doc?.verificationStatus || 'Not Uploaded'}
+                            />
+                          </div>
+                          <p className="text-xs text-slate-400 truncate mt-1">
+                            {doc?.originalFilename || 'No file uploaded'}
                           </p>
-                          <StatusBadge
-                            status={doc?.verificationStatus || 'Not Uploaded'}
-                          />
+                          {isRejected && doc?.rejectionReason && (
+                            <p className="text-[11px] font-semibold text-red-600 mt-1">
+                              Rejected reason: {doc.rejectionReason}
+                            </p>
+                          )}
                         </div>
-                        <p className="text-xs text-slate-400 truncate mt-1">
-                          {doc?.originalFilename || 'No file uploaded'}
-                        </p>
+
+                        {doc?.url && (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPreviewDoc({
+                                  title: DOC_LABELS[docKey],
+                                  url: doc.url!,
+                                  mime: doc.mimeType,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-700 hover:text-slate-950"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              Preview
+                            </button>
+                            <a
+                              href={`${doc.url}&download=1`}
+                              download={doc.originalFilename}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-700 hover:text-[#3F6212]"
+                              title="Download document"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                            </a>
+                          </div>
+                        )}
                       </div>
 
-                      {doc?.url && (
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPreviewDoc({
-                                title: DOC_LABELS[docKey],
-                                url: doc.url!,
-                                mime: doc.mimeType,
-                              })
-                            }
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-700 hover:text-slate-950"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            Preview
-                          </button>
-                          <a
-                            href={`${doc.url}&download=1`}
-                            download={doc.originalFilename}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-700 hover:text-[#3F6212]"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                          </a>
+                      {uploaded && (
+                        <div className="pt-2 border-t border-slate-200/80 space-y-2">
+                          {isRejectingThis ? (
+                            <div className="flex flex-col sm:flex-row gap-2">
+                              <Input
+                                value={rejectReasonDraft}
+                                onChange={(e) => setRejectReasonDraft(e.target.value)}
+                                placeholder="Reason for rejection (optional)"
+                                className="text-xs"
+                              />
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={busyThis}
+                                  onClick={() => {
+                                    const nextDocs = {
+                                      ...selectedDriver.documents,
+                                      [docKey]: {
+                                        ...doc,
+                                        verificationStatus: 'Rejected' as DocumentVerificationStatus,
+                                        rejectionReason: rejectReasonDraft.trim() || undefined,
+                                      },
+                                    };
+                                    void handleUpdateKycDocs(
+                                      docKey,
+                                      nextDocs,
+                                      DOC_LABELS[docKey]
+                                    );
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold disabled:opacity-50"
+                                >
+                                  {busyThis ? 'Saving...' : 'Confirm Reject'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyThis}
+                                  onClick={() => {
+                                    setRejectingDocKey(null);
+                                    setRejectReasonDraft('');
+                                  }}
+                                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-600"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-2 flex-wrap">
+                              {!isVerified && (
+                                <button
+                                  type="button"
+                                  disabled={busyThis}
+                                  onClick={() => {
+                                    const nextDocs = {
+                                      ...selectedDriver.documents,
+                                      [docKey]: {
+                                        ...doc,
+                                        verificationStatus: 'Verified' as DocumentVerificationStatus,
+                                        rejectionReason: undefined,
+                                      },
+                                    };
+                                    void handleUpdateKycDocs(
+                                      docKey,
+                                      nextDocs,
+                                      DOC_LABELS[docKey]
+                                    );
+                                  }}
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold disabled:opacity-50"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  {busyThis ? 'Approving...' : 'Approve'}
+                                </button>
+                              )}
+                              {!isRejected && (
+                                <button
+                                  type="button"
+                                  disabled={busyThis}
+                                  onClick={() => {
+                                    setRejectingDocKey(docKey);
+                                    setRejectReasonDraft(doc?.rejectionReason || '');
+                                  }}
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold disabled:opacity-50"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                  Reject
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -1962,8 +2746,17 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filteredDrivers.map((d) => {
-                  const veh = vehicles.find((v) => v.id === d.assignedVehicleId);
-                  const bat = batteries.find((b) => b.id === d.assignedBatteryId);
+                  const {
+                    vehicle: veh,
+                    battery: bat,
+                    charger: chg,
+                  } = resolveDriverAssignedAssets(
+                    d,
+                    vehicles,
+                    batteries,
+                    chargers,
+                    assignments
+                  );
                   const docs = Object.values(d.documents || {});
                   const verifiedCount = docs.filter(
                     (x) => x.verificationStatus === 'Verified'
@@ -1995,14 +2788,27 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                         </div>
                       </td>
                       <td className="py-3.5 px-4">
-                        {veh ? (
-                          <div>
-                            <div className="text-slate-950 font-medium">
-                              {veh.registrationNumber}
-                            </div>
-                            <div className="text-[11px] font-mono text-[#3F6212]">
-                              {bat?.bmsMacAddress || bat?.slickBatteryId || 'No BMS'}
-                            </div>
+                        {veh || bat || chg ? (
+                          <div className="space-y-0.5">
+                            {veh && (
+                              <div className="text-slate-950 font-medium">
+                                {veh.registrationNumber}{' '}
+                                <span className="text-[11px] text-slate-400 font-mono">
+                                  ({veh.slickVehicleId})
+                                </span>
+                              </div>
+                            )}
+                            {bat && (
+                              <div className="text-[11px] font-mono text-[#3F6212]">
+                                {bat.slickBatteryId}
+                                {bat.bmsMacAddress ? ` • ${bat.bmsMacAddress}` : ''}
+                              </div>
+                            )}
+                            {chg && (
+                              <div className="text-[11px] font-mono text-slate-500">
+                                {chg.slickChargerId}
+                              </div>
+                            )}
                           </div>
                         ) : (
                           <span className="text-slate-400 inline-flex items-center gap-1">

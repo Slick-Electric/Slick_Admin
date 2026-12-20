@@ -9,7 +9,10 @@ import type {
   Driver,
   DriverDocType,
   DriverDocument,
+  DriverRequestRecord,
+  DriverRequestStatus,
   DriverSubscription,
+  DriverUpdatePayload,
   MediaRecord,
   PlanFrequency,
   SubscriptionPlan,
@@ -18,6 +21,7 @@ import type {
   Vehicle,
 } from '../types';
 import { computePenaltyAmount, round2 } from '../utils/billing';
+import { isDriverKycApproved } from '../utils/kyc';
 
 export class SupabaseSchemaMissingError extends Error {
   constructor(message = 'Supabase tables are not created yet. Run 001_slick_admin_schema.sql in your Supabase SQL Editor.') {
@@ -244,7 +248,7 @@ export async function sbGetVehicles(): Promise<Vehicle[]> {
       variant: r.variant || '',
       manufacturingYear: r.manufacturing_year,
       colour: r.colour || '',
-      fuelType: r.fuel_type || 'Petrol',
+      fuelType: r.fuel_type || 'Battery',
       engineCapacityCc: r.engine_capacity_cc ?? undefined,
       isGpsInstalled: r.is_gps_installed,
       gps: gpsRow
@@ -298,7 +302,7 @@ export async function sbCreateVehicle(payload: Partial<Vehicle>): Promise<Vehicl
       variant: payload.variant || null,
       manufacturing_year: Number(payload.manufacturingYear),
       colour: payload.colour || null,
-      fuel_type: payload.fuelType || 'Petrol',
+      fuel_type: payload.fuelType || 'Battery',
       engine_capacity_cc: payload.engineCapacityCc || null,
       is_gps_installed: Boolean(payload.isGpsInstalled),
       has_insurance: Boolean(payload.hasInsurance),
@@ -1067,29 +1071,205 @@ export async function sbCreateDriver(payload: Partial<Driver>): Promise<Driver> 
   return all.find((item) => item.id === d.id)!;
 }
 
-export async function sbUpdateDriver(id: string, payload: Partial<Driver>): Promise<Driver> {
+async function syncDriverAssignedAsset(opts: {
+  sb: ReturnType<typeof assertSupabase>;
+  driverId: string;
+  label: string;
+  driverCol: 'assigned_vehicle_id' | 'assigned_battery_id' | 'assigned_charger_id';
+  assetTable: 'vehicles' | 'batteries' | 'chargers';
+  asgTable?: 'battery_assignments' | 'charger_assignments';
+  asgCol?: 'battery_id' | 'charger_id';
+  prevId?: string | null;
+  nextId: string | null;
+}): Promise<void> {
+  const { sb, driverId, label, driverCol, assetTable, asgTable, asgCol, prevId, nextId } = opts;
+  if (nextId && nextId !== prevId) {
+    const { data: conflict } = await sb
+      .from('drivers')
+      .select('id, full_name, slick_driver_id')
+      .eq(driverCol, nextId)
+      .neq('id', driverId)
+      .limit(1)
+      .maybeSingle();
+    if (conflict) {
+      throw new Error(
+        `${label} is already assigned to ${conflict.full_name} (${conflict.slick_driver_id}).`
+      );
+    }
+  }
+  if (prevId && prevId !== nextId) {
+    let stillHeld = false;
+    if (asgTable && asgCol) {
+      const { data: activeAsg } = await sb
+        .from(asgTable)
+        .select('id')
+        .eq(asgCol, prevId)
+        .eq('assignment_status', 'Active')
+        .limit(1)
+        .maybeSingle();
+      if (activeAsg) stillHeld = true;
+    }
+    if (!stillHeld) {
+      await sb.from(assetTable).update({ status: 'Available' }).eq('id', prevId).eq('status', 'Assigned');
+    }
+  }
+  if (nextId) {
+    await sb.from(assetTable).update({ status: 'Assigned' }).eq('id', nextId);
+  }
+}
+
+export async function sbUpdateDriver(id: string, payload: DriverUpdatePayload): Promise<Driver> {
   const sb = assertSupabase();
   const now = new Date().toISOString();
 
   const { data: existing } = await sb
     .from('drivers')
-    .select('assigned_vehicle_id')
+    .select('assigned_vehicle_id, assigned_battery_id, assigned_charger_id, has_valid_dl, currently_working, driver_documents(*)')
     .eq('id', id)
     .single();
 
-  const updateFields: Record<string, unknown> = { last_app_sync_at: now };
-  if (payload.applicationStatus !== undefined) updateFields.application_status = payload.applicationStatus;
-  if ('assignedVehicleId' in payload) {
-    updateFields.assigned_vehicle_id = payload.assignedVehicleId || null;
-    if (existing?.assigned_vehicle_id && existing.assigned_vehicle_id !== payload.assignedVehicleId) {
-      await sb.from('vehicles').update({ status: 'Available' }).eq('id', existing.assigned_vehicle_id);
-    }
-    if (payload.assignedVehicleId) {
-      await sb.from('vehicles').update({ status: 'Assigned' }).eq('id', payload.assignedVehicleId);
+  const assigningNewVeh = Boolean(
+    'assignedVehicleId' in payload &&
+      payload.assignedVehicleId &&
+      payload.assignedVehicleId !== (existing?.assigned_vehicle_id ? String(existing.assigned_vehicle_id) : '')
+  );
+  const assigningNewBat = Boolean(
+    'assignedBatteryId' in payload &&
+      payload.assignedBatteryId &&
+      payload.assignedBatteryId !== (existing?.assigned_battery_id ? String(existing.assigned_battery_id) : '')
+  );
+  const assigningNewChg = Boolean(
+    'assignedChargerId' in payload &&
+      payload.assignedChargerId &&
+      payload.assignedChargerId !== (existing?.assigned_charger_id ? String(existing.assigned_charger_id) : '')
+  );
+  if (assigningNewVeh || assigningNewBat || assigningNewChg) {
+    const existingHydrated = existing ? await hydrateDriverRow(existing as Record<string, unknown>) : null;
+    const mergedDocs = payload.documents
+      ? { ...(existingHydrated?.documents || {}), ...payload.documents }
+      : existingHydrated?.documents;
+    const kycReady = isDriverKycApproved({
+      hasValidDl: payload.hasValidDl ?? existingHydrated?.hasValidDl ?? false,
+      currentlyWorking: payload.currentlyWorking ?? existingHydrated?.currentlyWorking,
+      documents: (mergedDocs || {}) as Driver['documents'],
+    });
+    if (!kycReady) {
+      throw new Error(
+        'Approve all required KYC documents before assigning a vehicle, battery, or charger.'
+      );
     }
   }
-  if ('assignedBatteryId' in payload) updateFields.assigned_battery_id = payload.assignedBatteryId || null;
-  if ('assignedChargerId' in payload) updateFields.assigned_charger_id = payload.assignedChargerId || null;
+
+  const updateFields: Record<string, unknown> = { last_app_sync_at: now };
+  if (payload.applicationStatus !== undefined) updateFields.application_status = payload.applicationStatus;
+  // Step 1: Personal
+  if (payload.fullName !== undefined) updateFields.full_name = payload.fullName;
+  if (payload.mobileNumber !== undefined) updateFields.mobile_number = payload.mobileNumber;
+  if (payload.otpVerified !== undefined) updateFields.otp_verified = Boolean(payload.otpVerified);
+  if (payload.email !== undefined) updateFields.email = payload.email || null;
+  if (payload.emailVerified !== undefined) updateFields.email_verified = Boolean(payload.emailVerified);
+  if (payload.alternateMobile !== undefined) updateFields.alternate_mobile = payload.alternateMobile || null;
+  if (payload.dateOfBirth !== undefined) updateFields.date_of_birth = payload.dateOfBirth || null;
+  if (payload.gender !== undefined) updateFields.gender = payload.gender || null;
+  if (payload.profilePhotoPath !== undefined) updateFields.profile_photo_path = payload.profilePhotoPath || null;
+  if (payload.residentialAddress !== undefined) updateFields.residential_address = payload.residentialAddress || null;
+  if (payload.pinCode !== undefined) updateFields.pin_code = payload.pinCode || null;
+  if (payload.state !== undefined) updateFields.state = payload.state || null;
+  if (payload.city !== undefined) updateFields.city = payload.city || null;
+  if (payload.emergencyContactName !== undefined) updateFields.emergency_contact_name = payload.emergencyContactName || null;
+  if (payload.emergencyContactNumber !== undefined) updateFields.emergency_contact_number = payload.emergencyContactNumber || null;
+  // Step 2: Employment
+  if (payload.currentlyWorking !== undefined) updateFields.currently_working = payload.currentlyWorking || null;
+  if (payload.deliveryCompany !== undefined) updateFields.delivery_company = payload.deliveryCompany || null;
+  if (payload.otherCompanyName !== undefined) updateFields.other_company_name = payload.otherCompanyName || null;
+  if (payload.employeePartnerId !== undefined) updateFields.employee_partner_id = payload.employeePartnerId || null;
+  if (payload.employmentType !== undefined) updateFields.employment_type = payload.employmentType || null;
+  if (payload.jobRole !== undefined) updateFields.job_role = payload.jobRole || null;
+  if (payload.workingSince !== undefined) updateFields.working_since = payload.workingSince || null;
+  if (payload.totalDeliveryExperience !== undefined) updateFields.total_delivery_experience = payload.totalDeliveryExperience || null;
+  // Step 3: Working Location
+  if (payload.workingPinCode !== undefined) updateFields.working_pin_code = payload.workingPinCode || null;
+  if (payload.workingState !== undefined) updateFields.working_state = payload.workingState || null;
+  if (payload.workingCity !== undefined) updateFields.working_city = payload.workingCity || null;
+  if (payload.hubName !== undefined) updateFields.hub_name = payload.hubName || null;
+  if (payload.hubBranchId !== undefined) updateFields.hub_branch_id = payload.hubBranchId || null;
+  if (payload.hubAddress !== undefined) updateFields.hub_address = payload.hubAddress || null;
+  if (payload.workingAreaLocality !== undefined) updateFields.working_area_locality = payload.workingAreaLocality || null;
+  if (payload.preferredDeliveryArea !== undefined) updateFields.preferred_delivery_area = payload.preferredDeliveryArea || null;
+  if (payload.hubContactNumber !== undefined) updateFields.hub_contact_number = payload.hubContactNumber || null;
+  // Step 4: Delivery Work
+  if (payload.deliveryWorkType !== undefined) updateFields.delivery_work_type = payload.deliveryWorkType || null;
+  if (payload.avgDailyDistanceKm !== undefined) {
+    updateFields.avg_daily_distance_km =
+      payload.avgDailyDistanceKm === '' || payload.avgDailyDistanceKm === null
+        ? null
+        : Number(payload.avgDailyDistanceKm);
+  }
+  if (payload.avgWorkingHours !== undefined) {
+    updateFields.avg_working_hours =
+      payload.avgWorkingHours === '' || payload.avgWorkingHours === null
+        ? null
+        : Number(payload.avgWorkingHours);
+  }
+  if (payload.workingDaysPerWeek !== undefined) {
+    updateFields.working_days_per_week =
+      payload.workingDaysPerWeek === '' || payload.workingDaysPerWeek === null
+        ? null
+        : Number(payload.workingDaysPerWeek);
+  }
+  if (payload.preferredShift !== undefined) updateFields.preferred_shift = payload.preferredShift || null;
+  // Step 5: Driving & Vehicle
+  if (payload.drivingExperience !== undefined) updateFields.driving_experience = payload.drivingExperience || null;
+  if (payload.hasValidDl !== undefined) updateFields.has_valid_dl = Boolean(payload.hasValidDl);
+  if (payload.dlNumber !== undefined) updateFields.dl_number = payload.dlNumber || null;
+  if (payload.dlExpiryDate !== undefined) updateFields.dl_expiry_date = payload.dlExpiryDate || null;
+  if (payload.currentVehicleType !== undefined) updateFields.current_vehicle_type = payload.currentVehicleType || null;
+  // Step 7: Terms
+  if (payload.acceptedTerms !== undefined) updateFields.accepted_terms = Boolean(payload.acceptedTerms);
+  if (payload.acceptedPrivacy !== undefined) updateFields.accepted_privacy = Boolean(payload.acceptedPrivacy);
+  if ('assignedVehicleId' in payload) {
+    const nextVeh = payload.assignedVehicleId ? String(payload.assignedVehicleId).trim() : null;
+    await syncDriverAssignedAsset({
+      sb,
+      driverId: id,
+      label: 'Vehicle',
+      driverCol: 'assigned_vehicle_id',
+      assetTable: 'vehicles',
+      prevId: existing?.assigned_vehicle_id ? String(existing.assigned_vehicle_id) : null,
+      nextId: nextVeh,
+    });
+    updateFields.assigned_vehicle_id = nextVeh;
+  }
+  if ('assignedBatteryId' in payload) {
+    const nextBat = payload.assignedBatteryId ? String(payload.assignedBatteryId).trim() : null;
+    await syncDriverAssignedAsset({
+      sb,
+      driverId: id,
+      label: 'Battery',
+      driverCol: 'assigned_battery_id',
+      assetTable: 'batteries',
+      asgTable: 'battery_assignments',
+      asgCol: 'battery_id',
+      prevId: existing?.assigned_battery_id ? String(existing.assigned_battery_id) : null,
+      nextId: nextBat,
+    });
+    updateFields.assigned_battery_id = nextBat;
+  }
+  if ('assignedChargerId' in payload) {
+    const nextChg = payload.assignedChargerId ? String(payload.assignedChargerId).trim() : null;
+    await syncDriverAssignedAsset({
+      sb,
+      driverId: id,
+      label: 'Charger',
+      driverCol: 'assigned_charger_id',
+      assetTable: 'chargers',
+      asgTable: 'charger_assignments',
+      asgCol: 'charger_id',
+      prevId: existing?.assigned_charger_id ? String(existing.assigned_charger_id) : null,
+      nextId: nextChg,
+    });
+    updateFields.assigned_charger_id = nextChg;
+  }
   if (payload.depositAmountInr !== undefined) updateFields.deposit_amount_inr = payload.depositAmountInr;
   if (payload.depositStatus !== undefined) updateFields.deposit_status = payload.depositStatus;
   if (payload.depositPaymentMethod !== undefined) updateFields.deposit_payment_method = payload.depositPaymentMethod || null;
@@ -1131,11 +1311,47 @@ export async function sbDeleteDriver(id: string): Promise<void> {
   const sb = assertSupabase();
   const { data: existing } = await sb
     .from('drivers')
-    .select('assigned_vehicle_id')
+    .select('assigned_vehicle_id, assigned_battery_id, assigned_charger_id')
     .eq('id', id)
     .maybeSingle();
   if (existing?.assigned_vehicle_id) {
-    await sb.from('vehicles').update({ status: 'Available' }).eq('id', existing.assigned_vehicle_id);
+    await sb
+      .from('vehicles')
+      .update({ status: 'Available' })
+      .eq('id', existing.assigned_vehicle_id)
+      .eq('status', 'Assigned');
+  }
+  if (existing?.assigned_battery_id) {
+    const { data: activeBat } = await sb
+      .from('battery_assignments')
+      .select('id')
+      .eq('battery_id', existing.assigned_battery_id)
+      .eq('assignment_status', 'Active')
+      .limit(1)
+      .maybeSingle();
+    if (!activeBat) {
+      await sb
+        .from('batteries')
+        .update({ status: 'Available' })
+        .eq('id', existing.assigned_battery_id)
+        .eq('status', 'Assigned');
+    }
+  }
+  if (existing?.assigned_charger_id) {
+    const { data: activeChg } = await sb
+      .from('charger_assignments')
+      .select('id')
+      .eq('charger_id', existing.assigned_charger_id)
+      .eq('assignment_status', 'Active')
+      .limit(1)
+      .maybeSingle();
+    if (!activeChg) {
+      await sb
+        .from('chargers')
+        .update({ status: 'Available' })
+        .eq('id', existing.assigned_charger_id)
+        .eq('status', 'Assigned');
+    }
   }
   const { error } = await sb.from('drivers').delete().eq('id', id);
   handleSbError(error);
@@ -1623,4 +1839,103 @@ export async function sbUpdateDriverSubscriptionPayment(
 
   await sbUpdateDriver(driverId, { subscription: updatedSub });
   return { ok: true, subscription: updatedSub };
+}
+
+async function sbLoadDriverRequestsList(): Promise<DriverRequestRecord[]> {
+  const sb = assertSupabase();
+  const { data, error } = await sb
+    .from('deposit_settings')
+    .select('instructions')
+    .eq('id', 'driver_requests')
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data?.instructions) return [];
+  try {
+    const parsed = JSON.parse(String(data.instructions));
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as DriverRequestRecord[]).sort((a, b) =>
+      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function sbSaveDriverRequestsList(
+  list: DriverRequestRecord[]
+): Promise<DriverRequestRecord[]> {
+  const sb = assertSupabase();
+  const sorted = [...list].sort((a, b) =>
+    String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+  );
+  const { error } = await sb.from('deposit_settings').upsert({
+    id: 'driver_requests',
+    fixed_amount_inr: 0,
+    title: 'Slick Driver Service & Leave Requests',
+    upi_id: null,
+    instructions: JSON.stringify(sorted),
+    require_before_assignment: false,
+    updated_at: new Date().toISOString(),
+  });
+  if (error) throw new Error(error.message);
+  return sorted;
+}
+
+export async function sbGetDriverRequests(): Promise<DriverRequestRecord[]> {
+  return sbLoadDriverRequestsList();
+}
+
+export async function sbUpdateDriverRequest(
+  id: string,
+  payload: {
+    status: DriverRequestStatus;
+    adminNote?: string;
+    scheduledDate?: string;
+    scheduledTime?: string;
+    assignedAgentName?: string;
+    assignedAgentPhone?: string;
+  }
+): Promise<DriverRequestRecord> {
+  const list = await sbLoadDriverRequestsList();
+  const idx = list.findIndex((r) => r.id === id);
+  if (idx < 0) throw new Error('Request not found.');
+  const ts = new Date().toISOString();
+  const existing = list[idx];
+  const updated: DriverRequestRecord = {
+    ...existing,
+    status: payload.status,
+    adminNote:
+      payload.adminNote !== undefined
+        ? String(payload.adminNote || '').trim() || undefined
+        : existing.adminNote,
+    scheduledDate:
+      payload.scheduledDate !== undefined
+        ? String(payload.scheduledDate || '').trim() || undefined
+        : existing.scheduledDate,
+    scheduledTime:
+      payload.scheduledTime !== undefined
+        ? String(payload.scheduledTime || '').trim() || undefined
+        : existing.scheduledTime,
+    assignedAgentName:
+      payload.assignedAgentName !== undefined
+        ? String(payload.assignedAgentName || '').trim() || undefined
+        : existing.assignedAgentName,
+    assignedAgentPhone:
+      payload.assignedAgentPhone !== undefined
+        ? String(payload.assignedAgentPhone || '').trim() || undefined
+        : existing.assignedAgentPhone,
+    reviewedAt: ts,
+    updatedAt: ts,
+  };
+  const next = [...list];
+  next[idx] = updated;
+  await sbSaveDriverRequestsList(next);
+  return updated;
+}
+
+export async function sbDeleteDriverRequest(id: string): Promise<{ ok: boolean }> {
+  const list = await sbLoadDriverRequestsList();
+  const next = list.filter((r) => r.id !== id);
+  await sbSaveDriverRequestsList(next);
+  return { ok: true };
 }

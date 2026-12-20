@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { History, Link2, RefreshCw, Unlink } from 'lucide-react';
-import type { Battery, Charger, ComponentAssignment, Vehicle } from '../../types';
+import type { Battery, Charger, ComponentAssignment, Driver, Vehicle } from '../../types';
 import { api } from '../../services/api';
 import { Select, StatusBadge, formatDate } from '../ui/Common';
 
@@ -13,6 +13,7 @@ interface ComponentAssignmentPanelProps {
   batteries: Battery[];
   chargers: Charger[];
   assignments: ComponentAssignment[];
+  drivers?: Driver[];
   onChanged: () => Promise<void>;
 }
 
@@ -25,6 +26,7 @@ export const ComponentAssignmentPanel: React.FC<ComponentAssignmentPanelProps> =
   batteries,
   chargers,
   assignments,
+  drivers = [],
   onChanged,
 }) => {
   const [selectedVehicleId, setSelectedVehicleId] = useState('');
@@ -244,25 +246,50 @@ export const ComponentAssignmentPanel: React.FC<ComponentAssignmentPanelProps> =
         </div>
       )}
 
-      {(mode === 'battery' || mode === 'charger') && (
+      {(mode === 'battery' || mode === 'charger') && (() => {
+        const activeAsg = mode === 'battery' ? activeBatteryAsg : activeChargerAsg;
+        const compId = mode === 'battery' ? battery?.id : charger?.id;
+        const directDriver = compId
+          ? drivers.find((d) =>
+              mode === 'battery'
+                ? d.assignedBatteryId === compId
+                : d.assignedChargerId === compId
+            ) || null
+          : null;
+        const vehicleDriver = activeAsg
+          ? drivers.find((d) => d.assignedVehicleId === activeAsg.vehicleId) || null
+          : null;
+        const ownerDriver = directDriver || vehicleDriver;
+
+        return (
         <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <h4 className="text-sm font-bold text-slate-900">Current Vehicle Assignment</h4>
-              {((mode === 'battery' && activeBatteryAsg) || (mode === 'charger' && activeChargerAsg)) ? (
-                <p className="text-xs text-slate-600 mt-1">
-                  Assigned to{' '}
-                  <span className="font-semibold text-[#3F6212]">
-                    {getVehicleLabel(
-                      mode === 'battery' ? activeBatteryAsg?.vehicleId : activeChargerAsg?.vehicleId
-                    )}
-                  </span>{' '}
-                  since{' '}
-                  {formatDate(
-                    mode === 'battery'
-                      ? activeBatteryAsg?.assignmentDate
-                      : activeChargerAsg?.assignmentDate
+              <h4 className="text-sm font-bold text-slate-900">Current Vehicle &amp; Driver Assignment</h4>
+              {activeAsg ? (
+                <div className="text-xs text-slate-600 mt-1 space-y-0.5">
+                  <p>
+                    Assigned to vehicle{' '}
+                    <span className="font-semibold text-[#3F6212]">
+                      {getVehicleLabel(activeAsg.vehicleId)}
+                    </span>{' '}
+                    since {formatDate(activeAsg.assignmentDate)}
+                  </p>
+                  {ownerDriver && (
+                    <p>
+                      Driver:{' '}
+                      <span className="font-semibold text-slate-900">
+                        {ownerDriver.fullName} ({ownerDriver.slickDriverId})
+                      </span>
+                    </p>
                   )}
+                </div>
+              ) : ownerDriver ? (
+                <p className="text-xs text-slate-600 mt-1">
+                  Assigned directly to driver{' '}
+                  <span className="font-semibold text-[#3F6212]">
+                    {ownerDriver.fullName} ({ownerDriver.slickDriverId})
+                  </span>
                 </p>
               ) : (
                 <p className="text-xs text-slate-500 mt-1">Currently unassigned (Available).</p>
@@ -295,16 +322,12 @@ export const ComponentAssignmentPanel: React.FC<ComponentAssignmentPanelProps> =
               onChange={(e) => setSelectedVehicleId(e.target.value)}
             >
               <option value="">
-                {(mode === 'battery' ? activeBatteryAsg : activeChargerAsg)
+                {activeAsg
                   ? 'Reassign / Replace onto another vehicle...'
                   : 'Assign to a vehicle...'}
               </option>
               {vehicles
-                .filter(
-                  (v) =>
-                    v.id !==
-                    (mode === 'battery' ? activeBatteryAsg?.vehicleId : activeChargerAsg?.vehicleId)
-                )
+                .filter((v) => v.id !== activeAsg?.vehicleId)
                 .map((v) => (
                   <option key={v.id} value={v.id}>
                     {v.slickVehicleId} — {v.registrationNumber} ({v.brand} {v.model})
@@ -324,13 +347,12 @@ export const ComponentAssignmentPanel: React.FC<ComponentAssignmentPanelProps> =
               className="shrink-0 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#C8F23A] text-slate-950 text-xs font-bold disabled:opacity-40"
             >
               <Link2 className="w-3.5 h-3.5" />
-              {(mode === 'battery' ? activeBatteryAsg : activeChargerAsg)
-                ? 'Reassign Vehicle'
-                : 'Assign to Vehicle'}
+              {activeAsg ? 'Reassign Vehicle' : 'Assign to Vehicle'}
             </button>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Assignment History */}
       <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4">

@@ -18,9 +18,12 @@ import type {
   Battery,
   Charger,
   ComponentAssignment,
+  Driver,
   Vehicle,
 } from '../../types';
 import { api } from '../../services/api';
+import { getVehicleAssignmentInfo } from '../../utils/assignments';
+import { AssetAssignmentBanner } from './AssetAssignmentBanner';
 import {
   ASSET_STATUSES,
   ConfirmModal,
@@ -46,6 +49,7 @@ interface VehiclesTabProps {
   batteries: Battery[];
   chargers: Charger[];
   assignments: ComponentAssignment[];
+  drivers?: Driver[];
   onRefresh: () => Promise<void>;
 }
 
@@ -65,6 +69,7 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
   batteries,
   chargers,
   assignments,
+  drivers = [],
   onRefresh,
 }) => {
   const [mode, setMode] = useState<Mode>(() => {
@@ -100,7 +105,7 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
   const [variant, setVariant] = useState('');
   const [mfgYear, setMfgYear] = useState('2025');
   const [colour, setColour] = useState('');
-  const [fuelType, setFuelType] = useState('Petrol');
+  const [fuelType, setFuelType] = useState('Battery');
   const [engineCc, setEngineCc] = useState('');
   const [vehicleStatus, setVehicleStatus] = useState<AssetStatus>('Available');
 
@@ -143,7 +148,8 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
   const filteredVehicles = useMemo(() => {
     const q = search.trim().toLowerCase();
     return vehicles.filter((v) => {
-      if (statusFilter !== 'ALL' && v.status !== statusFilter) return false;
+      const { effectiveStatus, assignedDriver } = getVehicleAssignmentInfo(v, drivers);
+      if (statusFilter !== 'ALL' && effectiveStatus !== statusFilter) return false;
       if (gpsFilter === 'YES' && !v.isGpsInstalled) return false;
       if (gpsFilter === 'NO' && v.isGpsInstalled) return false;
       if (insFilter === 'YES' && !v.hasInsurance) return false;
@@ -155,10 +161,12 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
         v.brand.toLowerCase().includes(q) ||
         v.model.toLowerCase().includes(q) ||
         v.chassisNumber.toLowerCase().includes(q) ||
-        v.engineNumber.toLowerCase().includes(q)
+        v.engineNumber.toLowerCase().includes(q) ||
+        (assignedDriver?.fullName || '').toLowerCase().includes(q) ||
+        (assignedDriver?.slickDriverId || '').toLowerCase().includes(q)
       );
     });
-  }, [vehicles, search, statusFilter, gpsFilter, insFilter]);
+  }, [vehicles, drivers, search, statusFilter, gpsFilter, insFilter]);
 
   const resetForm = () => {
     setRegNo('');
@@ -169,7 +177,7 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
     setVariant('');
     setMfgYear(String(new Date().getFullYear()));
     setColour('');
-    setFuelType('Petrol');
+    setFuelType('Battery');
     setEngineCc('');
     setVehicleStatus('Available');
     setIsGpsInstalled(false);
@@ -212,7 +220,7 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
     setVariant(v.variant || '');
     setMfgYear(String(v.manufacturingYear));
     setColour(v.colour || '');
-    setFuelType(v.fuelType || 'Petrol');
+    setFuelType(v.fuelType || 'Battery');
     setEngineCc(v.engineCapacityCc ? String(v.engineCapacityCc) : '');
     setVehicleStatus(v.status);
 
@@ -369,7 +377,7 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
         variant: variant.trim(),
         manufacturingYear: Number(mfgYear),
         colour: colour.trim(),
-        fuelType: fuelType || 'Petrol',
+        fuelType: fuelType || 'Battery',
         engineCapacityCc: engineCc ? Number(engineCc) : undefined,
         isGpsInstalled,
         gps: isGpsInstalled
@@ -452,6 +460,10 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
   // DETAIL VIEW
   // ========================================================================
   if (mode === 'detail' && selectedVehicle) {
+    const { effectiveStatus, assignedDriver } = getVehicleAssignmentInfo(
+      selectedVehicle,
+      drivers
+    );
     return (
       <div className="space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -468,7 +480,7 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
                 <span className="text-xs font-mono font-bold text-[#3F6212]">
                   {selectedVehicle.slickVehicleId}
                 </span>
-                <StatusBadge status={selectedVehicle.status} />
+                <StatusBadge status={effectiveStatus} />
               </div>
               <h2 className="text-xl font-bold text-slate-950 mt-0.5">
                 {selectedVehicle.registrationNumber} — {selectedVehicle.brand}{' '}
@@ -496,6 +508,12 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
             </button>
           </div>
         </div>
+
+        <AssetAssignmentBanner
+          assetLabel="Vehicle"
+          effectiveStatus={effectiveStatus}
+          assignedDriver={assignedDriver}
+        />
 
         {/* Detail Cards Grid */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -616,6 +634,7 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
             batteries={batteries}
             chargers={chargers}
             assignments={assignments}
+            drivers={drivers}
             onChanged={onRefresh}
           />
         </div>
@@ -753,8 +772,10 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
               />
             </div>
             <div>
-              <FieldLabel label="Fuel Type" hint="Default: Petrol" />
+              <FieldLabel label="Fuel Type" hint="Default: Battery" />
               <Select value={fuelType} onChange={(e) => setFuelType(e.target.value)}>
+                <option value="Battery">Battery</option>
+                <option value="Electric">Electric</option>
                 <option value="Petrol">Petrol</option>
                 <option value="CNG">CNG</option>
                 <option value="Hybrid">Hybrid</option>
@@ -1213,12 +1234,22 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
                   <th className="py-3.5 px-4 font-semibold">Insurance Status</th>
                   <th className="py-3.5 px-4 font-semibold">Odometer Reading</th>
                   <th className="py-3.5 px-4 font-semibold">Vehicle Status</th>
+                  <th className="py-3.5 px-4 font-semibold">Assigned To</th>
                   <th className="py-3.5 px-4 font-semibold text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredVehicles.map((v) => (
-                  <tr key={v.id} className="hover:bg-slate-50/70 transition-colors">
+                {filteredVehicles.map((v) => {
+                  const { effectiveStatus, assignedDriver } = getVehicleAssignmentInfo(v, drivers);
+                  return (
+                  <tr
+                    key={v.id}
+                    onClick={() => {
+                      setSelectedId(v.id);
+                      setMode('detail');
+                    }}
+                    className="hover:bg-slate-50/70 transition-colors cursor-pointer"
+                  >
                     <td className="py-3.5 px-4 font-mono font-bold text-[#3F6212]">
                       {v.slickVehicleId}
                     </td>
@@ -1252,9 +1283,21 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
                       {v.currentOdometerKm.toLocaleString('en-IN')} km
                     </td>
                     <td className="py-3.5 px-4">
-                      <StatusBadge status={v.status} />
+                      <StatusBadge status={effectiveStatus} />
                     </td>
                     <td className="py-3.5 px-4">
+                      {assignedDriver ? (
+                        <div>
+                          <div className="font-semibold text-slate-900">{assignedDriver.fullName}</div>
+                          <div className="text-[11px] font-mono text-[#3F6212]">
+                            {assignedDriver.slickDriverId}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="text-slate-400">Available</span>
+                      )}
+                    </td>
+                    <td className="py-3.5 px-4" onClick={(e) => e.stopPropagation()}>
                       <div className="flex items-center justify-end gap-1">
                         <button
                           type="button"
@@ -1286,7 +1329,8 @@ export const VehiclesTab: React.FC<VehiclesTabProps> = ({
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

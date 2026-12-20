@@ -17,7 +17,8 @@ export const StatusBadge: React.FC<{ status: string }> = ({ status }) => {
     status === 'Assigned' ||
     status === 'Under Verification' ||
     status === 'Registration Completed' ||
-    status === 'In Progress'
+    status === 'In Progress' ||
+    status === 'Scheduled'
   ) {
     cls = 'bg-sky-50 text-sky-700 border-sky-200';
   } else if (

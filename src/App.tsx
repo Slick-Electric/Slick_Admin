@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   BatteryCharging,
   Bell,
   Bike,
@@ -55,6 +56,7 @@ import { FixedDepositView } from './components/deposits/FixedDepositView';
 import { TermsSettingsView } from './components/terms/TermsSettingsView';
 import { ServiceLeaveRequestsView } from './components/requests/ServiceLeaveRequestsView';
 import { ZoneManagementView } from './components/zones/ZoneManagementView';
+import { ZoneAlertsView } from './components/zones/ZoneAlertsView';
 
 type SidebarSection =
   | 'dashboard'
@@ -64,6 +66,7 @@ type SidebarSection =
   | 'chargers'
   | 'drivers'
   | 'zones'
+  | 'zone-alerts'
   | 'requests'
   | 'terms'
   | 'settings';
@@ -76,6 +79,7 @@ export function App() {
       saved === 'chargers' ||
       saved === 'drivers' ||
       saved === 'zones' ||
+      saved === 'zone-alerts' ||
       saved === 'requests' ||
       saved === 'deposits' ||
       saved === 'terms' ||
@@ -85,12 +89,16 @@ export function App() {
       : 'dashboard';
   });
   const [assetMenuOpen, setAssetMenuOpen] = useState<boolean>(true);
+  const [zoneMenuOpen, setZoneMenuOpen] = useState<boolean>(true);
   const [assetNavSeq, setAssetNavSeq] = useState(0);
 
   useEffect(() => {
     sessionStorage.setItem('slick_active_section', section);
     if (section === 'vehicles' || section === 'batteries' || section === 'chargers') {
       setAssetMenuOpen(true);
+    }
+    if (section === 'zones' || section === 'zone-alerts') {
+      setZoneMenuOpen(true);
     }
   }, [section]);
   const [openDriverOnboarding, setOpenDriverOnboarding] = useState(false);
@@ -279,6 +287,7 @@ export function App() {
     key: SidebarSection;
     label: string;
     icon: React.ReactNode;
+    badge?: number;
   };
 
   const assetSubItems: SidebarItem[] = [
@@ -326,7 +335,7 @@ export function App() {
           id: `za-${za.id}`,
           title: `Zone Out Alert — ${za.driverName}`,
           detail: `${za.zoneNames.join(', ') || 'Outside Zone'} • ${dtLabel}`,
-          targetSection: 'zones',
+          targetSection: 'zone-alerts',
         });
       }
     }
@@ -369,7 +378,28 @@ export function App() {
       }
     }
     return items;
-  }, [drivers, driverRequests, depositSettings.fixedAmountInr]);
+  }, [drivers, driverRequests, zoneAlerts, depositSettings.fixedAmountInr]);
+
+  const activeZoneAlertsCount = React.useMemo(
+    () => zoneAlerts.filter((a) => a.status === 'Active').length,
+    [zoneAlerts]
+  );
+
+  const zoneSubItems: SidebarItem[] = [
+    {
+      key: 'zones',
+      label: 'Zones',
+      icon: <MapPin className="w-4 h-4" />,
+    },
+    {
+      key: 'zone-alerts',
+      label: 'Alerts',
+      icon: <AlertTriangle className="w-4 h-4" />,
+      badge: activeZoneAlertsCount,
+    },
+  ];
+
+  const isZoneSection = section === 'zones' || section === 'zone-alerts';
 
   const sectionLabel =
     section === 'dashboard'
@@ -386,17 +416,22 @@ export function App() {
                 ? 'Driver Management'
                 : section === 'zones'
                   ? 'Zone Management'
-                  : section === 'requests'
-                    ? 'Service & Leave Requests'
-                    : section === 'terms'
-                      ? 'Terms & Conditions'
-                      : 'Settings';
+                  : section === 'zone-alerts'
+                    ? 'Zones • Alerts'
+                    : section === 'requests'
+                      ? 'Service & Leave Requests'
+                      : section === 'terms'
+                        ? 'Terms & Conditions'
+                        : 'Settings';
 
   const navigateSidebar = (target: SidebarSection) => {
     if (target === 'vehicles' || target === 'batteries' || target === 'chargers') {
       sessionStorage.removeItem(`slick_${target}_tab_mode`);
       setAssetMenuOpen(true);
       setAssetNavSeq((n) => n + 1);
+    }
+    if (target === 'zones' || target === 'zone-alerts') {
+      setZoneMenuOpen(true);
     }
     setSection(target);
     setMobileMenuOpen(false);
@@ -437,6 +472,14 @@ export function App() {
           <span className={active ? 'text-[#4D7C0F]' : ''}>{item.icon}</span>
           {!isCollapsed && <span>{item.label}</span>}
         </span>
+        {!isCollapsed && item.badge !== undefined && item.badge > 0 && (
+          <span className="px-1.5 py-0.5 rounded-full bg-red-600 text-white text-[10px] font-bold leading-none">
+            {item.badge}
+          </span>
+        )}
+        {isCollapsed && item.badge !== undefined && item.badge > 0 && (
+          <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-red-600" />
+        )}
       </button>
     );
   };
@@ -557,13 +600,47 @@ export function App() {
             isCollapsed
           )}
 
-          {renderNavButton(
-            {
-              key: 'zones',
-              label: 'Zones',
-              icon: <MapPin className="w-4 h-4" />,
-            },
-            isCollapsed
+          {isCollapsed ? (
+            <div className="pt-1 pb-1 my-1 border-y border-slate-100 space-y-1">
+              {zoneSubItems.map((sub) => renderNavButton(sub, true, true))}
+            </div>
+          ) : (
+            <div className="space-y-1">
+              <button
+                type="button"
+                onClick={() => setZoneMenuOpen((prev) => !prev)}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] transition-all ${
+                  isZoneSection
+                    ? 'text-slate-950 font-bold bg-slate-50'
+                    : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-950'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <span className={isZoneSection ? 'text-[#4D7C0F]' : ''}>
+                    <MapPin className="w-4 h-4" />
+                  </span>
+                  <span>Zones</span>
+                </span>
+                <span className="flex items-center gap-1.5">
+                  {!zoneMenuOpen && activeZoneAlertsCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-red-600 text-white text-[10px] font-bold leading-none">
+                      {activeZoneAlertsCount}
+                    </span>
+                  )}
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+                      zoneMenuOpen ? 'rotate-0' : '-rotate-90'
+                    }`}
+                  />
+                </span>
+              </button>
+
+              {zoneMenuOpen && (
+                <div className="ml-4 pl-2.5 border-l border-slate-200 space-y-0.5">
+                  {zoneSubItems.map((sub) => renderNavButton(sub, false, true))}
+                </div>
+              )}
+            </div>
           )}
 
           {renderNavButton(
@@ -770,68 +847,6 @@ export function App() {
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
-          {zoneAlerts.some((a) => a.status === 'Active') && (
-            <div className="mb-5 rounded-2xl border border-red-200 bg-red-50 px-4 py-3.5 space-y-2">
-              <div className="flex items-center justify-between gap-3 flex-wrap">
-                <span className="text-xs sm:text-sm font-extrabold text-red-800 flex items-center gap-2">
-                  <MapPin className="w-4 h-4 text-red-600" />
-                  Driver Zone-Out Alert ({zoneAlerts.filter((a) => a.status === 'Active').length} Active)
-                </span>
-                <button
-                  type="button"
-                  onClick={() => navigateSidebar('zones')}
-                  className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold"
-                >
-                  Open Zones &amp; Alerts
-                </button>
-              </div>
-              <div className="space-y-1.5">
-                {zoneAlerts
-                  .filter((a) => a.status === 'Active')
-                  .slice(0, 3)
-                  .map((a) => (
-                    <div
-                      key={a.id}
-                      className="rounded-xl bg-white/90 border border-red-100 px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                    >
-                      <div>
-                        <span className="font-bold text-slate-950">
-                          {a.driverName}
-                        </span>
-                        {a.slickDriverId ? (
-                          <span className="ml-1.5 font-mono text-[11px] text-slate-500">
-                            ({a.slickDriverId})
-                          </span>
-                        ) : null}
-                        {a.vehicleRegNo ? (
-                          <span className="ml-1.5 font-semibold text-slate-700">
-                            • {a.vehicleRegNo}
-                          </span>
-                        ) : null}
-                        <span className="text-red-700 font-medium block sm:inline sm:ml-2">
-                          crossed outside {a.zoneNames.join(', ') || 'assigned zone'} on{' '}
-                          {new Date(a.triggeredAt).toLocaleString('en-IN', {
-                            day: '2-digit',
-                            month: 'short',
-                            year: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void handleResolveZoneAlert(a.id)}
-                        className="self-start sm:self-auto px-2.5 py-1 rounded-lg border border-red-200 text-red-700 hover:bg-red-100 font-semibold text-[11px] shrink-0"
-                      >
-                        Resolve
-                      </button>
-                    </div>
-                  ))}
-              </div>
-            </div>
-          )}
-
           {schemaMissing && (
             <div className="mb-5 rounded-2xl border border-[#BEF264] bg-[#F7FEE7] px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
@@ -912,6 +927,7 @@ export function App() {
                   batteries={batteries}
                   chargers={chargers}
                   assignments={assignments}
+                  drivers={drivers}
                   onRefresh={refreshAll}
                 />
               )}
@@ -923,6 +939,7 @@ export function App() {
                   vehicles={vehicles}
                   chargers={chargers}
                   assignments={assignments}
+                  drivers={drivers}
                   onRefresh={refreshAll}
                 />
               )}
@@ -934,6 +951,7 @@ export function App() {
                   vehicles={vehicles}
                   batteries={batteries}
                   assignments={assignments}
+                  drivers={drivers}
                   onRefresh={refreshAll}
                 />
               )}
@@ -944,6 +962,7 @@ export function App() {
                   vehicles={vehicles}
                   batteries={batteries}
                   chargers={chargers}
+                  assignments={assignments}
                   zones={zones}
                   zoneAlerts={zoneAlerts}
                   onResolveZoneAlert={handleResolveZoneAlert}
@@ -963,6 +982,15 @@ export function App() {
                   zoneAlerts={zoneAlerts}
                   onResolveZoneAlert={handleResolveZoneAlert}
                   onRefresh={refreshAll}
+                />
+              )}
+
+              {section === 'zone-alerts' && (
+                <ZoneAlertsView
+                  zoneAlerts={zoneAlerts}
+                  onResolveZoneAlert={handleResolveZoneAlert}
+                  onRefresh={refreshAll}
+                  onOpenZones={() => navigateSidebar('zones')}
                 />
               )}
 

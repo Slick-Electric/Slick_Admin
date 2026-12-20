@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { ArrowLeft, BatteryCharging, Edit3, Eye, Plus, Search, Trash2 } from 'lucide-react';
-import type { AssetStatus, Battery, Charger, ComponentAssignment, Vehicle } from '../../types';
+import type { AssetStatus, Battery, Charger, ComponentAssignment, Driver, Vehicle } from '../../types';
 import { api } from '../../services/api';
+import { getBatteryAssignmentInfo } from '../../utils/assignments';
+import { AssetAssignmentBanner } from './AssetAssignmentBanner';
 import {
   ASSET_STATUSES,
   ConfirmModal,
@@ -27,6 +29,7 @@ interface BatteriesTabProps {
   vehicles: Vehicle[];
   chargers: Charger[];
   assignments: ComponentAssignment[];
+  drivers?: Driver[];
   onRefresh: () => Promise<void>;
 }
 
@@ -43,6 +46,7 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
   vehicles,
   chargers,
   assignments,
+  drivers = [],
   onRefresh,
 }) => {
   const [mode, setMode] = useState<Mode>(() => {
@@ -101,7 +105,13 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
   const filteredBatteries = useMemo(() => {
     const q = search.trim().toLowerCase();
     return batteries.filter((b) => {
-      if (statusFilter !== 'ALL' && b.status !== statusFilter) return false;
+      const { effectiveStatus, assignedDriver, assignedVehicle } = getBatteryAssignmentInfo(
+        b,
+        drivers,
+        vehicles,
+        assignments
+      );
+      if (statusFilter !== 'ALL' && effectiveStatus !== statusFilter) return false;
       if (chemistryFilter !== 'ALL' && b.chemistry !== chemistryFilter) return false;
       if (!q) return true;
       return (
@@ -110,10 +120,13 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
         b.model.toLowerCase().includes(q) ||
         b.serialNumber.toLowerCase().includes(q) ||
         (b.identificationNumber || '').toLowerCase().includes(q) ||
-        (b.bmsMacAddress || '').toLowerCase().includes(q)
+        (b.bmsMacAddress || '').toLowerCase().includes(q) ||
+        (assignedDriver?.fullName || '').toLowerCase().includes(q) ||
+        (assignedDriver?.slickDriverId || '').toLowerCase().includes(q) ||
+        (assignedVehicle?.registrationNumber || '').toLowerCase().includes(q)
       );
     });
-  }, [batteries, search, statusFilter, chemistryFilter]);
+  }, [batteries, drivers, vehicles, assignments, search, statusFilter, chemistryFilter]);
 
   const resetForm = () => {
     setBrand('');
@@ -307,6 +320,12 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
   // DETAIL VIEW
   // ========================================================================
   if (mode === 'detail' && selectedBattery) {
+    const {
+      effectiveStatus,
+      assignedDriver,
+      assignedVehicle,
+      assignmentDate,
+    } = getBatteryAssignmentInfo(selectedBattery, drivers, vehicles, assignments);
     return (
       <div className="space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -323,7 +342,7 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
                 <span className="text-xs font-mono font-bold text-[#3F6212]">
                   {selectedBattery.slickBatteryId}
                 </span>
-                <StatusBadge status={selectedBattery.status} />
+                <StatusBadge status={effectiveStatus} />
               </div>
               <h2 className="text-xl font-bold text-slate-950 mt-0.5">
                 {selectedBattery.brand} {selectedBattery.model}
@@ -350,6 +369,14 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
             </button>
           </div>
         </div>
+
+        <AssetAssignmentBanner
+          assetLabel="Battery"
+          effectiveStatus={effectiveStatus}
+          assignedDriver={assignedDriver}
+          assignedVehicle={assignedVehicle}
+          assignmentDate={assignmentDate}
+        />
 
         <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs p-5">
           <h3 className="text-sm font-bold text-slate-950 mb-4">
@@ -416,6 +443,7 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
             batteries={batteries}
             chargers={chargers}
             assignments={assignments}
+            drivers={drivers}
             onChanged={onRefresh}
           />
         </div>
@@ -807,12 +835,23 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
                   <th className="py-3.5 px-4 font-semibold">Capacity</th>
                   <th className="py-3.5 px-4 font-semibold">Chemistry</th>
                   <th className="py-3.5 px-4 font-semibold">Battery Status</th>
+                  <th className="py-3.5 px-4 font-semibold">Assigned To</th>
                   <th className="py-3.5 px-4 font-semibold text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredBatteries.map((b) => (
-                  <tr key={b.id} className="hover:bg-slate-50/70">
+                {filteredBatteries.map((b) => {
+                  const { effectiveStatus, assignedDriver, assignedVehicle } =
+                    getBatteryAssignmentInfo(b, drivers, vehicles, assignments);
+                  return (
+                  <tr
+                    key={b.id}
+                    onClick={() => {
+                      setSelectedId(b.id);
+                      setMode('detail');
+                    }}
+                    className="hover:bg-slate-50/70 cursor-pointer"
+                  >
                     <td className="py-3.5 px-4 font-mono font-bold text-[#3F6212]">
                       {b.slickBatteryId}
                     </td>
@@ -828,9 +867,31 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
                     </td>
                     <td className="py-3.5 px-4 text-slate-600">{b.chemistry || '—'}</td>
                     <td className="py-3.5 px-4">
-                      <StatusBadge status={b.status} />
+                      <StatusBadge status={effectiveStatus} />
                     </td>
                     <td className="py-3.5 px-4">
+                      {assignedDriver ? (
+                        <div>
+                          <div className="font-semibold text-slate-900">{assignedDriver.fullName}</div>
+                          <div className="text-[11px] font-mono text-[#3F6212]">
+                            {assignedDriver.slickDriverId}
+                            {assignedVehicle ? ` • ${assignedVehicle.slickVehicleId}` : ''}
+                          </div>
+                        </div>
+                      ) : assignedVehicle ? (
+                        <div>
+                          <div className="font-semibold text-slate-900">
+                            {assignedVehicle.slickVehicleId}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {assignedVehicle.registrationNumber}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="text-slate-400">Available</span>
+                      )}
+                    </td>
+                    <td className="py-3.5 px-4" onClick={(e) => e.stopPropagation()}>
                       <div className="flex items-center justify-end gap-1">
                         <button
                           type="button"
@@ -862,7 +923,8 @@ export const BatteriesTab: React.FC<BatteriesTabProps> = ({
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

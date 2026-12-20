@@ -1,6 +1,6 @@
 import React from 'react';
 import { BatteryCharging, Bike, PlugZap } from 'lucide-react';
-import type { Battery, Charger, ComponentAssignment, Vehicle } from '../../types';
+import type { Battery, Charger, ComponentAssignment, Driver, Vehicle } from '../../types';
 import { VehiclesTab } from './VehiclesTab';
 import { ChargersTab } from './ChargersTab';
 import { BatteriesTab } from './BatteriesTab';
@@ -14,6 +14,7 @@ interface VehicleManagementViewProps {
   chargers: Charger[];
   batteries: Battery[];
   assignments: ComponentAssignment[];
+  drivers?: Driver[];
   onRefresh: () => Promise<void>;
 }
 
@@ -34,6 +35,7 @@ export const VehicleManagementView: React.FC<VehicleManagementViewProps> = ({
   chargers,
   batteries,
   assignments,
+  drivers = [],
   onRefresh,
 }) => {
   const counts: Record<VehicleManagementTab, number> = {
@@ -89,6 +91,7 @@ export const VehicleManagementView: React.FC<VehicleManagementViewProps> = ({
           batteries={batteries}
           chargers={chargers}
           assignments={assignments}
+          drivers={drivers}
           onRefresh={onRefresh}
         />
       )}
@@ -98,6 +101,7 @@ export const VehicleManagementView: React.FC<VehicleManagementViewProps> = ({
           vehicles={vehicles}
           batteries={batteries}
           assignments={assignments}
+          drivers={drivers}
           onRefresh={onRefresh}
         />
       )}
@@ -107,6 +111,7 @@ export const VehicleManagementView: React.FC<VehicleManagementViewProps> = ({
           vehicles={vehicles}
           chargers={chargers}
           assignments={assignments}
+          drivers={drivers}
           onRefresh={onRefresh}
         />
       )}
