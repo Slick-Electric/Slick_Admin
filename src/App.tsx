@@ -14,6 +14,7 @@ import {
   IndianRupee,
   Layers,
   LayoutDashboard,
+  Lock,
   MapPin,
   Menu,
   PanelLeftClose,
@@ -48,6 +49,11 @@ import schemaSql from '../supabase/migrations/001_slick_admin_schema.sql?raw';
 import upgradeSql from '../supabase/migrations/002_email_and_deposit.sql?raw';
 import billingSql from '../supabase/migrations/003_billing_and_subscriptions.sql?raw';
 import { DashboardView } from './components/dashboard/DashboardView';
+import { PaymentDeductionView } from './components/deposits/PaymentDeductionView';
+import {
+  ADMIN_AUTH_STORAGE_KEY,
+  AdminLoginScreen,
+} from './components/auth/AdminLoginScreen';
 import { VehiclesTab } from './components/vehicles/VehiclesTab';
 import { BatteriesTab } from './components/vehicles/BatteriesTab';
 import { ChargersTab } from './components/vehicles/ChargersTab';
@@ -61,6 +67,7 @@ import { ZoneAlertsView } from './components/zones/ZoneAlertsView';
 type SidebarSection =
   | 'dashboard'
   | 'deposits'
+  | 'deductions'
   | 'vehicles'
   | 'batteries'
   | 'chargers'
@@ -72,6 +79,13 @@ type SidebarSection =
   | 'settings';
 
 export function App() {
+  const [isAuthed, setIsAuthed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(ADMIN_AUTH_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
   const [section, setSection] = useState<SidebarSection>(() => {
     const saved = sessionStorage.getItem('slick_active_section');
     return saved === 'vehicles' ||
@@ -82,6 +96,7 @@ export function App() {
       saved === 'zone-alerts' ||
       saved === 'requests' ||
       saved === 'deposits' ||
+      saved === 'deductions' ||
       saved === 'terms' ||
       saved === 'settings' ||
       saved === 'dashboard'
@@ -262,15 +277,27 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (!isAuthed) return;
     void refreshAll();
-  }, [refreshAll]);
+  }, [isAuthed, refreshAll]);
 
   useEffect(() => {
+    if (!isAuthed) return;
     const timer = setInterval(() => {
       void api.getZoneAlerts().then(setZoneAlerts).catch(() => undefined);
     }, 20000);
     return () => clearInterval(timer);
-  }, []);
+  }, [isAuthed]);
+
+  const handleLockPanel = () => {
+    try {
+      localStorage.removeItem(ADMIN_AUTH_STORAGE_KEY);
+    } catch {
+      // Ignore storage error
+    }
+    setIsAuthed(false);
+    setMobileMenuOpen(false);
+  };
 
   const handleResolveZoneAlert = async (alertId: string) => {
     await api.resolveZoneAlert(alertId);
@@ -406,6 +433,8 @@ export function App() {
       ? 'Dashboard'
       : section === 'deposits'
         ? 'Billing'
+        : section === 'deductions'
+          ? 'Payment Deduction'
         : section === 'vehicles'
           ? 'Asset Management • Vehicles'
           : section === 'batteries'
@@ -713,9 +742,25 @@ export function App() {
           </span>
           {!isCollapsed && <span className="w-2 h-2 rounded-full bg-[#65A30D]" />}
         </button>
+
+        <button
+          type="button"
+          title="Lock / Logout"
+          onClick={handleLockPanel}
+          className={`w-full flex items-center ${
+            isCollapsed ? 'justify-center px-2 py-2.5' : 'gap-2.5 px-3 py-2.5'
+          } rounded-xl text-[13px] font-medium text-slate-600 hover:bg-red-50 hover:text-red-700 transition-all`}
+        >
+          <Lock className="w-4 h-4" />
+          {!isCollapsed && <span>Lock / Logout</span>}
+        </button>
       </div>
     </div>
   );
+
+  if (!isAuthed) {
+    return <AdminLoginScreen onAuthenticated={() => setIsAuthed(true)} />;
+  }
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex">
@@ -766,8 +811,22 @@ export function App() {
             </h1>
           </div>
 
-          {/* Right Side: Notifications & Logged-in User */}
+          {/* Right Side: Payment Deduction CTA, Notifications & Logged-in User */}
           <div className="flex items-center gap-2.5 relative">
+            <button
+              type="button"
+              title="Payment Deduction (No-Bill Leave / Service Days)"
+              onClick={() => setSection('deductions')}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-extrabold transition-colors ${
+                section === 'deductions'
+                  ? 'bg-[#C8F23A] border-[#C8F23A] text-slate-950'
+                  : 'bg-[#F7FEE7] border-[#D9F99D] text-[#3F6212] hover:bg-[#C8F23A] hover:text-slate-950'
+              }`}
+            >
+              <IndianRupee className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Deduction</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setNotificationsOpen((prev) => !prev)}
@@ -997,6 +1056,16 @@ export function App() {
               {section === 'requests' && (
                 <ServiceLeaveRequestsView
                   requests={driverRequests}
+                  drivers={drivers}
+                  subscriptionPlans={subscriptionPlans}
+                  onRefresh={refreshAll}
+                />
+              )}
+
+              {section === 'deductions' && (
+                <PaymentDeductionView
+                  drivers={drivers}
+                  subscriptionPlans={subscriptionPlans}
                   onRefresh={refreshAll}
                 />
               )}

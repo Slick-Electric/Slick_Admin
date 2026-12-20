@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
+  Camera,
   CheckCircle2,
   Clock,
   Mic,
@@ -14,11 +15,20 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  Driver,
   DriverRequestKind,
   DriverRequestRecord,
   DriverRequestStatus,
+  DriverSubscription,
+  LeaveOdoStage,
+  SubscriptionPlan,
 } from '../../types';
 import { api } from '../../services/api';
+import {
+  addDaysYmd,
+  computePenaltyAmount,
+  round2,
+} from '../../utils/billing';
 import {
   ConfirmModal,
   EmptyState,
@@ -30,7 +40,39 @@ import {
 
 interface ServiceLeaveRequestsViewProps {
   requests: DriverRequestRecord[];
+  drivers?: Driver[];
+  subscriptionPlans?: SubscriptionPlan[];
   onRefresh: () => Promise<void>;
+}
+
+function listDatesInRange(startYmd: string, endYmd: string): string[] {
+  const out: string[] = [];
+  let cur = startYmd.slice(0, 10);
+  const end = (endYmd || startYmd).slice(0, 10);
+  let guard = 0;
+  while (cur <= end && guard < 45) {
+    out.push(cur);
+    cur = addDaysYmd(cur, 1);
+    guard += 1;
+  }
+  return out;
+}
+
+function getOdoStageBadge(stage?: LeaveOdoStage): { label: string; cls: string } | null {
+  if (!stage) return null;
+  if (stage === 'before_required') {
+    return { label: 'Waiting: Start ODO', cls: 'bg-amber-100 text-amber-900 border border-amber-300' };
+  }
+  if (stage === 'before_submitted') {
+    return { label: 'Start ODO Uploaded', cls: 'bg-sky-100 text-sky-900 border border-sky-300' };
+  }
+  if (stage === 'after_required') {
+    return { label: 'Waiting: Return ODO', cls: 'bg-amber-100 text-amber-900 border border-amber-300' };
+  }
+  if (stage === 'after_submitted') {
+    return { label: 'Ready for Final Approval', cls: 'bg-emerald-100 text-emerald-900 border border-emerald-300' };
+  }
+  return { label: 'ODO Verified • Waived', cls: 'bg-emerald-600 text-white' };
 }
 
 function formatYmd(ymd?: string): string {
@@ -43,6 +85,20 @@ function formatYmd(ymd?: string): string {
     day: '2-digit',
     month: 'short',
     year: 'numeric',
+  });
+}
+
+function formatUploadedDateTime(iso?: string): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  return dt.toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
   });
 }
 
@@ -64,6 +120,8 @@ function formatDuration(sec?: number): string {
 
 export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> = ({
   requests,
+  drivers = [],
+  subscriptionPlans = [],
   onRefresh,
 }) => {
   const [kindTab, setKindTab] = useState<'all' | DriverRequestKind>('all');
@@ -84,6 +142,7 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
   >({});
   const [previewPhoto, setPreviewPhoto] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DriverRequestRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -136,6 +195,150 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
       assignedAgentName: item.assignedAgentName || '',
       assignedAgentPhone: item.assignedAgentPhone || '',
     };
+
+  const handleAskOdoStage = async (
+    reqItem: DriverRequestRecord,
+    nextStage: 'before_required' | 'after_required'
+  ) => {
+    setBusyId(reqItem.id);
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      const note =
+        remarkDrafts[reqItem.id] !== undefined
+          ? remarkDrafts[reqItem.id]
+          : reqItem.adminNote;
+      await api.updateDriverRequest(reqItem.id, {
+        status: 'Pending',
+        odoStage: nextStage,
+        adminNote: note,
+      });
+      await onRefresh();
+      setActionSuccess(
+        nextStage === 'before_required'
+          ? `Requested starting odometer photo from ${reqItem.driverName}. A full-screen upload prompt is now active in their app.`
+          : `Requested return odometer photo from ${reqItem.driverName} to complete leave verification.`
+      );
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Unable to request odometer photo'
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleApproveLeaveAndDeduct = async (reqItem: DriverRequestRecord) => {
+    setBusyId(reqItem.id);
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      const note =
+        remarkDrafts[reqItem.id] !== undefined
+          ? remarkDrafts[reqItem.id]
+          : reqItem.adminNote;
+      const cleanPhone = (reqItem.driverPhone || '').replace(/\D/g, '').slice(-10);
+      const matchedDriver = drivers.find(
+        (d) =>
+          (reqItem.driverId && d.id === reqItem.driverId) ||
+          (reqItem.slickDriverId && d.slickDriverId === reqItem.slickDriverId) ||
+          (cleanPhone && d.mobileNumber.replace(/\D/g, '').slice(-10) === cleanPhone)
+      );
+
+      let deductedAmountInr = 0;
+      let deductSummary = '';
+      if (
+        matchedDriver?.subscription &&
+        reqItem.fromDate &&
+        matchedDriver.subscription.paymentStatus !== 'Paid' &&
+        matchedDriver.subscription.paymentStatus !== 'Waived'
+      ) {
+        const sub = matchedDriver.subscription;
+        const cycleDates = listDatesInRange(sub.cycleStartDate, sub.cycleEndDate);
+        const leaveDates = listDatesInRange(
+          reqItem.fromDate,
+          reqItem.toDate || reqItem.fromDate
+        );
+        const existingDeducted = new Set(sub.deductedDates || []);
+        const newDeducted = new Set(existingDeducted);
+        let added = 0;
+        for (const dt of leaveDates) {
+          if (cycleDates.includes(dt) && !newDeducted.has(dt)) {
+            newDeducted.add(dt);
+            added += 1;
+          }
+        }
+        if (added > 0) {
+          const totalCycleDays = Math.max(1, Number(sub.cycleTotalDays || cycleDates.length || 1));
+          const plan = subscriptionPlans.find((p) => p.id === sub.planId);
+          const prevActive = Math.max(1, Number(sub.activeDays || cycleDates.length || 1));
+          const fullBase = plan
+            ? round2(Number(plan.baseAmountInr || 0))
+            : sub.isProrated
+              ? round2((Number(sub.baseAmountInr || 0) / prevActive) * totalCycleDays)
+              : round2(Number(sub.baseAmountInr || 0));
+          const perDayBase = fullBase / totalCycleDays;
+          const allDeductedInCycle = Array.from(newDeducted).filter((d) =>
+            cycleDates.includes(d)
+          );
+          const newActiveDays = Math.max(0, cycleDates.length - allDeductedInCycle.length);
+          const newBase = round2(perDayBase * newActiveDays);
+          const gstEnabled = Boolean(sub.gstEnabled);
+          const gstPercent = gstEnabled ? Number(sub.gstPercent || 0) : 0;
+          const newGst = gstEnabled ? round2((newBase * gstPercent) / 100) : 0;
+          const newTotal = round2(newBase + newGst);
+          const penaltyEval = computePenaltyAmount(
+            newTotal,
+            sub,
+            sub.graceEndsAt,
+            sub.paymentStatus
+          );
+          const newFinal = round2(newTotal + penaltyEval.penaltyAmountInr);
+          deductedAmountInr = Math.max(
+            0,
+            round2(Number(sub.finalPayableInr || sub.totalAmountInr || 0) - newFinal)
+          );
+          const updatedSub: DriverSubscription = {
+            ...sub,
+            activeDays: newActiveDays,
+            isProrated: newActiveDays < totalCycleDays,
+            baseAmountInr: newBase,
+            gstAmountInr: newGst,
+            totalAmountInr: newTotal,
+            penaltyAmountInr: penaltyEval.penaltyAmountInr,
+            finalPayableInr: newFinal,
+            paymentStatus: penaltyEval.isOverdue ? 'Overdue' : 'Pending',
+            deductedDates: allDeductedInCycle.sort(),
+            deductionNote: `Approved Leave (${formatYmd(reqItem.fromDate)}${
+              reqItem.toDate && reqItem.toDate !== reqItem.fromDate
+                ? ` – ${formatYmd(reqItem.toDate)}`
+                : ''
+            })`,
+            updatedAt: new Date().toISOString(),
+          };
+          await api.updateDriver(matchedDriver.id, { subscription: updatedSub });
+          deductSummary = ` Deducted ₹${deductedAmountInr.toLocaleString('en-IN')} (${added} ${added === 1 ? 'day' : 'days'}) automatically — new bill ₹${newFinal.toLocaleString('en-IN')}.`;
+        }
+      }
+
+      await api.updateDriverRequest(reqItem.id, {
+        status: 'Approved',
+        odoStage: 'approved_no_bill',
+        deductedAmountInr: deductedAmountInr || reqItem.deductedAmountInr,
+        adminNote: note,
+      });
+      await onRefresh();
+      setActionSuccess(
+        `Leave approved for ${reqItem.driverName}.${deductSummary || ' No unpaid matching day found to deduct.'}`
+      );
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Unable to approve leave and deduct billing'
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const handleStatusUpdate = async (
     reqItem: DriverRequestRecord,
@@ -353,6 +556,13 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
           </div>
         )}
 
+        {actionSuccess && (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-800 flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            {actionSuccess}
+          </div>
+        )}
+
         {filtered.length === 0 ? (
           <EmptyState
             icon={<Clock className="w-6 h-6" />}
@@ -404,6 +614,16 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
                               : 'Service Request'}
                         </span>
                         <StatusBadge status={item.status} />
+                        {item.kind === 'leave' && getOdoStageBadge(item.odoStage) && (
+                          <span
+                            className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-bold ${
+                              getOdoStageBadge(item.odoStage)!.cls
+                            }`}
+                          >
+                            <Camera className="w-3 h-3" />
+                            {getOdoStageBadge(item.odoStage)!.label}
+                          </span>
+                        )}
                         {item.slickDriverId && (
                           <span className="text-[11px] font-mono font-bold text-[#3F6212] bg-[#ECFCCB] px-2 py-0.5 rounded-full">
                             {item.slickDriverId}
@@ -441,6 +661,67 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
                             <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-bold text-[11px]">
                               {daysCount} {daysCount === 1 ? 'day' : 'days'}
                             </span>
+                          )}
+                          {item.deductedAmountInr ? (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold text-[11px]">
+                              ₹{Number(item.deductedAmountInr).toLocaleString('en-IN')} waived
+                            </span>
+                          ) : null}
+                        </div>
+                      )}
+
+                      {item.kind === 'leave' && (item.beforeOdoPhotoUrl || item.afterOdoPhotoUrl) && (
+                        <div className="flex flex-wrap gap-3 pt-1">
+                          {item.beforeOdoPhotoUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewPhoto(item.beforeOdoPhotoUrl || null)}
+                              className="group relative overflow-hidden rounded-xl border border-slate-200 bg-white text-left"
+                            >
+                              <img
+                                src={item.beforeOdoPhotoUrl}
+                                alt="Start odometer"
+                                className="h-28 w-40 object-cover transition-transform group-hover:scale-105"
+                              />
+                              <div className="px-2 py-1 text-[10.5px] font-bold text-slate-700 bg-white space-y-0.5">
+                                <div>
+                                  Start ODO
+                                  {item.beforeOdoKm !== undefined ? ` • ${item.beforeOdoKm} km` : ''}
+                                </div>
+                                {item.beforeOdoSubmittedAt && (
+                                  <div className="text-[9.5px] font-semibold text-slate-500">
+                                    {formatUploadedDateTime(item.beforeOdoSubmittedAt)}
+                                  </div>
+                                )}
+                              </div>
+                            </button>
+                          )}
+                          {item.afterOdoPhotoUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewPhoto(item.afterOdoPhotoUrl || null)}
+                              className="group relative overflow-hidden rounded-xl border border-slate-200 bg-white text-left"
+                            >
+                              <img
+                                src={item.afterOdoPhotoUrl}
+                                alt="Return odometer"
+                                className="h-28 w-40 object-cover transition-transform group-hover:scale-105"
+                              />
+                              <div className="px-2 py-1 text-[10.5px] font-bold text-slate-700 bg-white space-y-0.5">
+                                <div>
+                                  Return ODO
+                                  {item.afterOdoKm !== undefined ? ` • ${item.afterOdoKm} km` : ''}
+                                  {item.beforeOdoKm !== undefined && item.afterOdoKm !== undefined
+                                    ? ` (Δ ${(item.afterOdoKm - item.beforeOdoKm).toFixed(1)} km)`
+                                    : ''}
+                                </div>
+                                {item.afterOdoSubmittedAt && (
+                                  <div className="text-[9.5px] font-semibold text-slate-500">
+                                    {formatUploadedDateTime(item.afterOdoSubmittedAt)}
+                                  </div>
+                                )}
+                              </div>
+                            </button>
                           )}
                         </div>
                       )}
@@ -581,14 +862,50 @@ export const ServiceLeaveRequestsView: React.FC<ServiceLeaveRequestsViewProps> =
                       <div className="flex flex-wrap items-center gap-2">
                         {item.kind === 'leave' ? (
                           <>
+                            {!item.beforeOdoPhotoUrl &&
+                              item.odoStage !== 'before_required' &&
+                              item.odoStage !== 'approved_no_bill' &&
+                              item.status !== 'Rejected' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleAskOdoStage(item, 'before_required')}
+                                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold disabled:opacity-45"
+                                >
+                                  <Camera className="w-3.5 h-3.5" />
+                                  Ask ODO Meter
+                                </button>
+                              )}
+                            {Boolean(item.beforeOdoPhotoUrl) &&
+                              !item.afterOdoPhotoUrl &&
+                              item.odoStage !== 'after_required' &&
+                              item.odoStage !== 'approved_no_bill' &&
+                              item.status !== 'Rejected' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleAskOdoStage(item, 'after_required')}
+                                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-xs font-bold disabled:opacity-45"
+                                >
+                                  <Camera className="w-3.5 h-3.5" />
+                                  Ask Return ODO
+                                </button>
+                              )}
                             <button
                               type="button"
-                              disabled={isBusy || item.status === 'Approved'}
-                              onClick={() => void handleStatusUpdate(item, 'Approved')}
+                              disabled={
+                                isBusy ||
+                                item.status === 'Approved' ||
+                                item.odoStage === 'before_required' ||
+                                item.odoStage === 'after_required'
+                              }
+                              onClick={() => void handleApproveLeaveAndDeduct(item)}
                               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-bold disabled:opacity-45"
                             >
                               <CheckCircle2 className="w-3.5 h-3.5" />
-                              Approve Leave
+                              {item.odoStage === 'after_submitted'
+                                ? 'Approve & Deduct'
+                                : 'Approve Leave'}
                             </button>
                             <button
                               type="button"

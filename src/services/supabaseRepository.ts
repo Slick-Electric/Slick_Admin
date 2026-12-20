@@ -1,5 +1,6 @@
 import { getSupabaseClient, SUPABASE_BUCKETS } from '../lib/supabase';
 import type {
+  AppReleaseConfig,
   AssetStatus,
   Battery,
   Charger,
@@ -12,6 +13,7 @@ import type {
   DriverRequestRecord,
   DriverRequestStatus,
   DriverSubscription,
+  LeaveOdoStage,
   DriverUpdatePayload,
   MediaRecord,
   PlanFrequency,
@@ -19,6 +21,9 @@ import type {
   SyncedDriverPayload,
   TermsSettings,
   Vehicle,
+  ZoneOutAlertRecord,
+  ZonePinArea,
+  ZoneRecord,
 } from '../types';
 import { computePenaltyAmount, round2 } from '../utils/billing';
 import { isDriverKycApproved } from '../utils/kyc';
@@ -1888,12 +1893,20 @@ export async function sbGetDriverRequests(): Promise<DriverRequestRecord[]> {
 export async function sbUpdateDriverRequest(
   id: string,
   payload: {
-    status: DriverRequestStatus;
+    status?: DriverRequestStatus;
     adminNote?: string;
     scheduledDate?: string;
     scheduledTime?: string;
     assignedAgentName?: string;
     assignedAgentPhone?: string;
+    odoStage?: LeaveOdoStage;
+    beforeOdoPhotoUrl?: string;
+    beforeOdoKm?: number;
+    beforeOdoSubmittedAt?: string;
+    afterOdoPhotoUrl?: string;
+    afterOdoKm?: number;
+    afterOdoSubmittedAt?: string;
+    deductedAmountInr?: number;
   }
 ): Promise<DriverRequestRecord> {
   const list = await sbLoadDriverRequestsList();
@@ -1903,7 +1916,7 @@ export async function sbUpdateDriverRequest(
   const existing = list[idx];
   const updated: DriverRequestRecord = {
     ...existing,
-    status: payload.status,
+    status: payload.status ?? existing.status,
     adminNote:
       payload.adminNote !== undefined
         ? String(payload.adminNote || '').trim() || undefined
@@ -1924,6 +1937,31 @@ export async function sbUpdateDriverRequest(
       payload.assignedAgentPhone !== undefined
         ? String(payload.assignedAgentPhone || '').trim() || undefined
         : existing.assignedAgentPhone,
+    odoStage: payload.odoStage !== undefined ? payload.odoStage : existing.odoStage,
+    beforeOdoPhotoUrl:
+      payload.beforeOdoPhotoUrl !== undefined
+        ? payload.beforeOdoPhotoUrl
+        : existing.beforeOdoPhotoUrl,
+    beforeOdoKm:
+      payload.beforeOdoKm !== undefined ? payload.beforeOdoKm : existing.beforeOdoKm,
+    beforeOdoSubmittedAt:
+      payload.beforeOdoSubmittedAt !== undefined
+        ? payload.beforeOdoSubmittedAt
+        : existing.beforeOdoSubmittedAt,
+    afterOdoPhotoUrl:
+      payload.afterOdoPhotoUrl !== undefined
+        ? payload.afterOdoPhotoUrl
+        : existing.afterOdoPhotoUrl,
+    afterOdoKm:
+      payload.afterOdoKm !== undefined ? payload.afterOdoKm : existing.afterOdoKm,
+    afterOdoSubmittedAt:
+      payload.afterOdoSubmittedAt !== undefined
+        ? payload.afterOdoSubmittedAt
+        : existing.afterOdoSubmittedAt,
+    deductedAmountInr:
+      payload.deductedAmountInr !== undefined
+        ? payload.deductedAmountInr
+        : existing.deductedAmountInr,
     reviewedAt: ts,
     updatedAt: ts,
   };
@@ -1938,4 +1976,278 @@ export async function sbDeleteDriverRequest(id: string): Promise<{ ok: boolean }
   const next = list.filter((r) => r.id !== id);
   await sbSaveDriverRequestsList(next);
   return { ok: true };
+}
+
+// ============================================================================
+// ZONES, ZONE ALERTS & APP RELEASE (Supabase deposit_settings mirror for Vercel)
+// ============================================================================
+type ZoneStoreShape = {
+  zones: ZoneRecord[];
+  assignments: Record<string, string | string[]>;
+};
+
+async function sbLoadZonesStore(): Promise<ZoneStoreShape> {
+  const sb = assertSupabase();
+  const { data, error } = await sb
+    .from('deposit_settings')
+    .select('instructions')
+    .eq('id', 'driver_zones')
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data?.instructions) return { zones: [], assignments: {} };
+  try {
+    const parsed = JSON.parse(String(data.instructions)) as Partial<ZoneStoreShape>;
+    return {
+      zones: Array.isArray(parsed.zones) ? parsed.zones : [],
+      assignments:
+        parsed.assignments && typeof parsed.assignments === 'object'
+          ? parsed.assignments
+          : {},
+    };
+  } catch {
+    return { zones: [], assignments: {} };
+  }
+}
+
+async function sbSaveZonesStore(store: ZoneStoreShape): Promise<ZoneStoreShape> {
+  const sb = assertSupabase();
+  const normalized: ZoneStoreShape = {
+    zones: Array.isArray(store.zones) ? store.zones : [],
+    assignments:
+      store.assignments && typeof store.assignments === 'object'
+        ? store.assignments
+        : {},
+  };
+  const { error } = await sb.from('deposit_settings').upsert({
+    id: 'driver_zones',
+    fixed_amount_inr: 0,
+    title: 'Slick Driver Zones & Assignments',
+    upi_id: null,
+    instructions: JSON.stringify(normalized),
+    require_before_assignment: false,
+    updated_at: new Date().toISOString(),
+  });
+  if (error) throw new Error(error.message);
+  return normalized;
+}
+
+export async function sbGetZonesStore(): Promise<ZoneStoreShape> {
+  return sbLoadZonesStore();
+}
+
+export async function sbCreateZone(payload: {
+  name: string;
+  city?: string;
+  state?: string;
+  areas: ZonePinArea[];
+  isActive?: boolean;
+}): Promise<ZoneRecord> {
+  const store = await sbLoadZonesStore();
+  const ts = new Date().toISOString();
+  const nextNum = store.zones.length + 1;
+  const code = `SLK-ZN-${String(nextNum).padStart(3, '0')}`;
+  const areas = Array.isArray(payload.areas) ? payload.areas : [];
+  const pincodes = Array.from(new Set(areas.map((a) => String(a.pinCode || '').trim()).filter(Boolean)));
+  const first = areas[0];
+  const zone: ZoneRecord = {
+    id: `zone-${crypto.randomUUID().slice(0, 8)}`,
+    code,
+    name: String(payload.name || '').trim() || code,
+    city: payload.city || first?.city || '',
+    state: payload.state || first?.state || '',
+    pincodes,
+    areas,
+    centerLat: first?.centerLat ?? 12.9716,
+    centerLng: first?.centerLng ?? 77.5946,
+    isActive: payload.isActive !== false,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+  store.zones = [zone, ...store.zones];
+  await sbSaveZonesStore(store);
+  return zone;
+}
+
+export async function sbUpdateZone(
+  id: string,
+  payload: Partial<{
+    name: string;
+    city: string;
+    state: string;
+    areas: ZonePinArea[];
+    isActive: boolean;
+  }>
+): Promise<ZoneRecord> {
+  const store = await sbLoadZonesStore();
+  const idx = store.zones.findIndex((z) => z.id === id);
+  if (idx < 0) throw new Error('Zone not found.');
+  const existing = store.zones[idx];
+  const areas = payload.areas !== undefined ? payload.areas : existing.areas;
+  const pincodes = Array.from(new Set(areas.map((a) => String(a.pinCode || '').trim()).filter(Boolean)));
+  const first = areas[0];
+  const updated: ZoneRecord = {
+    ...existing,
+    name: payload.name !== undefined ? String(payload.name).trim() || existing.name : existing.name,
+    city: payload.city !== undefined ? payload.city : first?.city ?? existing.city,
+    state: payload.state !== undefined ? payload.state : first?.state ?? existing.state,
+    areas,
+    pincodes,
+    centerLat: first?.centerLat ?? existing.centerLat,
+    centerLng: first?.centerLng ?? existing.centerLng,
+    isActive: payload.isActive !== undefined ? Boolean(payload.isActive) : existing.isActive,
+    updatedAt: new Date().toISOString(),
+  };
+  store.zones[idx] = updated;
+  await sbSaveZonesStore(store);
+  return updated;
+}
+
+export async function sbDeleteZone(id: string): Promise<{ ok: boolean }> {
+  const store = await sbLoadZonesStore();
+  store.zones = store.zones.filter((z) => z.id !== id);
+  const nextAssignments: Record<string, string | string[]> = {};
+  for (const [k, v] of Object.entries(store.assignments)) {
+    const arr = Array.isArray(v) ? v : v ? [v] : [];
+    const filtered = arr.filter((zId) => zId !== id);
+    if (filtered.length > 0) nextAssignments[k] = filtered;
+  }
+  store.assignments = nextAssignments;
+  await sbSaveZonesStore(store);
+  return { ok: true };
+}
+
+export async function sbAssignDriverZone(
+  driverId: string,
+  payload: { zoneId?: string | null; zoneIds?: string[]; mobileNumber?: string }
+): Promise<{
+  ok: boolean;
+  assignedZoneId?: string;
+  assignedZone?: ZoneRecord | null;
+  assignedZoneIds?: string[];
+  assignedZones?: ZoneRecord[];
+}> {
+  const store = await sbLoadZonesStore();
+  const ids = Array.isArray(payload.zoneIds)
+    ? Array.from(new Set(payload.zoneIds.map((x) => String(x || '').trim()).filter(Boolean)))
+    : payload.zoneId
+      ? [String(payload.zoneId).trim()]
+      : [];
+  const zonesById = new Map(store.zones.map((z) => [z.id, z]));
+  const matched = ids.map((id) => zonesById.get(id)).filter((z): z is ZoneRecord => Boolean(z));
+  const cleanIds = matched.map((z) => z.id);
+  const phoneDigits = String(payload.mobileNumber || '').replace(/\D/g, '').slice(-10);
+
+  if (cleanIds.length > 0) {
+    store.assignments[driverId] = cleanIds;
+    if (phoneDigits.length === 10) {
+      store.assignments[`phone:${phoneDigits}`] = cleanIds;
+    }
+  } else {
+    delete store.assignments[driverId];
+    if (phoneDigits.length === 10) {
+      delete store.assignments[`phone:${phoneDigits}`];
+    }
+  }
+  await sbSaveZonesStore(store);
+  return {
+    ok: true,
+    assignedZoneId: matched[0]?.id,
+    assignedZone: matched[0] || null,
+    assignedZoneIds: cleanIds,
+    assignedZones: matched,
+  };
+}
+
+export async function sbGetZoneAlerts(): Promise<ZoneOutAlertRecord[]> {
+  const sb = assertSupabase();
+  const { data, error } = await sb
+    .from('deposit_settings')
+    .select('instructions')
+    .eq('id', 'driver_zone_alerts')
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data?.instructions) return [];
+  try {
+    const parsed = JSON.parse(String(data.instructions)) as { alerts?: ZoneOutAlertRecord[] };
+    return Array.isArray(parsed.alerts) ? parsed.alerts : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function sbResolveZoneAlert(id: string): Promise<ZoneOutAlertRecord> {
+  const sb = assertSupabase();
+  const alerts = await sbGetZoneAlerts();
+  const idx = alerts.findIndex((a) => a.id === id);
+  if (idx < 0) throw new Error('Zone alert not found.');
+  const updated: ZoneOutAlertRecord = {
+    ...alerts[idx],
+    status: 'Resolved',
+    resolvedAt: new Date().toISOString(),
+  };
+  const next = [...alerts];
+  next[idx] = updated;
+  const { error } = await sb.from('deposit_settings').upsert({
+    id: 'driver_zone_alerts',
+    fixed_amount_inr: 0,
+    title: 'Slick Driver Zone-Out Alerts',
+    upi_id: null,
+    instructions: JSON.stringify({ alerts: next.slice(0, 150) }),
+    require_before_assignment: false,
+    updated_at: new Date().toISOString(),
+  });
+  if (error) throw new Error(error.message);
+  return updated;
+}
+
+export async function sbGetAppRelease(): Promise<AppReleaseConfig> {
+  const sb = assertSupabase();
+  const { data, error } = await sb
+    .from('deposit_settings')
+    .select('instructions,updated_at')
+    .eq('id', 'driver_app_release')
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (data?.instructions) {
+    try {
+      const parsed = JSON.parse(String(data.instructions)) as AppReleaseConfig;
+      if (parsed && parsed.versionName) {
+        return { ...parsed, publishedAt: parsed.publishedAt || data.updated_at };
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+  return {
+    versionName: '1.0.0',
+    versionCode: 1,
+    apkUrl: '',
+    releaseNotes: '',
+    mandatory: true,
+  };
+}
+
+export async function sbPublishAppRelease(
+  payload: AppReleaseConfig
+): Promise<AppReleaseConfig> {
+  const sb = assertSupabase();
+  const nowIso = new Date().toISOString();
+  const saved: AppReleaseConfig = {
+    ...payload,
+    versionCode: Number(payload.versionCode || 1),
+    apkUrl: String(payload.apkUrl || '').trim(),
+    mandatory: payload.mandatory !== false,
+    publishedAt: nowIso,
+  };
+  const { error } = await sb.from('deposit_settings').upsert({
+    id: 'driver_app_release',
+    fixed_amount_inr: saved.versionCode,
+    title: 'Slick Driver App Release',
+    upi_id: null,
+    instructions: JSON.stringify(saved),
+    require_before_assignment: saved.mandatory,
+    updated_at: nowIso,
+  });
+  if (error) throw new Error(error.message);
+  return saved;
 }

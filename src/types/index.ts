@@ -221,6 +221,8 @@ export interface DriverSubscription {
   transactionRef?: string;
   paidAt?: string;
   cycleScheduleLabel?: string;
+  deductedDates?: string[];
+  deductionNote?: string;
   updatedAt: string;
 }
 
@@ -440,6 +442,13 @@ export type DriverRequestStatus =
   | 'Completed'
   | 'Rejected';
 
+export type LeaveOdoStage =
+  | 'before_required'
+  | 'before_submitted'
+  | 'after_required'
+  | 'after_submitted'
+  | 'approved_no_bill';
+
 export interface DriverRequestRecord {
   id: string;
   kind: DriverRequestKind;
@@ -462,6 +471,14 @@ export interface DriverRequestRecord {
   scheduledTime?: string;
   assignedAgentName?: string;
   assignedAgentPhone?: string;
+  odoStage?: LeaveOdoStage;
+  beforeOdoPhotoUrl?: string;
+  beforeOdoKm?: number;
+  beforeOdoSubmittedAt?: string;
+  afterOdoPhotoUrl?: string;
+  afterOdoKm?: number;
+  afterOdoSubmittedAt?: string;
+  deductedAmountInr?: number;
   status: DriverRequestStatus;
   adminNote?: string;
   reviewedAt?: string;

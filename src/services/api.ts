@@ -9,6 +9,7 @@ import type {
   DriverRequestStatus,
   DriverSubscription,
   DriverUpdatePayload,
+  LeaveOdoStage,
   MediaRecord,
   SubscriptionPlan,
   SyncedDriverPayload,
@@ -22,11 +23,13 @@ import { isSupabaseConfigured } from '../lib/supabase';
 import {
   sbAssignComponent,
   sbAssignDriverSubscription,
+  sbAssignDriverZone,
   sbCreateBattery,
   sbCreateCharger,
   sbCreateDriver,
   sbCreateSubscriptionPlan,
   sbCreateVehicle,
+  sbCreateZone,
   sbDeleteBattery,
   sbDeleteCharger,
   sbDeleteDriver,
@@ -34,6 +37,8 @@ import {
   sbDeleteMedia,
   sbDeleteSubscriptionPlan,
   sbDeleteVehicle,
+  sbDeleteZone,
+  sbGetAppRelease,
   sbGetAssignments,
   sbGetBatteries,
   sbGetChargers,
@@ -44,7 +49,11 @@ import {
   sbGetSyncedDrivers,
   sbGetTermsSettings,
   sbGetVehicles,
+  sbGetZoneAlerts,
+  sbGetZonesStore,
+  sbPublishAppRelease,
   sbRemoveComponent,
+  sbResolveZoneAlert,
   sbUpdateBattery,
   sbUpdateCharger,
   sbUpdateDepositSettings,
@@ -55,6 +64,7 @@ import {
   sbUpdateDriverSubscriptionPayment,
   sbUpdateSubscriptionPlan,
   sbUpdateVehicle,
+  sbUpdateZone,
   sbUploadMediaFile,
 } from './supabaseRepository';
 
@@ -515,12 +525,20 @@ export const api = {
   updateDriverRequest: (
     id: string,
     payload: {
-      status: DriverRequestStatus;
+      status?: DriverRequestStatus;
       adminNote?: string;
       scheduledDate?: string;
       scheduledTime?: string;
       assignedAgentName?: string;
       assignedAgentPhone?: string;
+      odoStage?: LeaveOdoStage;
+      beforeOdoPhotoUrl?: string;
+      beforeOdoKm?: number;
+      beforeOdoSubmittedAt?: string;
+      afterOdoPhotoUrl?: string;
+      afterOdoKm?: number;
+      afterOdoSubmittedAt?: string;
+      deductedAmountInr?: number;
     }
   ) =>
     useSb()
@@ -538,7 +556,9 @@ export const api = {
   lookupZonePinArea: (pin: string) =>
     request<ZonePinArea>(`/api/zones/lookup-pin/${encodeURIComponent(pin)}`),
   getZonesStore: () =>
-    request<{ zones: ZoneRecord[]; assignments: Record<string, string | string[]> }>('/api/zones'),
+    useSb()
+      ? sbGetZonesStore()
+      : request<{ zones: ZoneRecord[]; assignments: Record<string, string | string[]> }>('/api/zones'),
   createZone: (payload: {
     name: string;
     city?: string;
@@ -546,10 +566,12 @@ export const api = {
     areas: ZonePinArea[];
     isActive?: boolean;
   }) =>
-    request<ZoneRecord>('/api/zones', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    useSb()
+      ? sbCreateZone(payload)
+      : request<ZoneRecord>('/api/zones', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
   updateZone: (
     id: string,
     payload: Partial<{
@@ -560,43 +582,59 @@ export const api = {
       isActive: boolean;
     }>
   ) =>
-    request<ZoneRecord>(`/api/zones/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
+    useSb()
+      ? sbUpdateZone(id, payload)
+      : request<ZoneRecord>(`/api/zones/${encodeURIComponent(id)}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        }),
   deleteZone: (id: string) =>
-    request<{ ok: boolean }>(`/api/zones/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+    useSb()
+      ? sbDeleteZone(id)
+      : request<{ ok: boolean }>(`/api/zones/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }),
   assignDriverZone: (
     driverId: string,
     payload: { zoneId?: string | null; zoneIds?: string[]; mobileNumber?: string }
   ) =>
-    request<{
-      ok: boolean;
-      assignedZoneId?: string;
-      assignedZone?: ZoneRecord | null;
-      assignedZoneIds?: string[];
-      assignedZones?: ZoneRecord[];
-    }>(
-      `/api/drivers/${encodeURIComponent(driverId)}/zone`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
-  getZoneAlerts: () => request<ZoneOutAlertRecord[]>('/api/zone-alerts'),
+    useSb()
+      ? sbAssignDriverZone(driverId, payload)
+      : request<{
+          ok: boolean;
+          assignedZoneId?: string;
+          assignedZone?: ZoneRecord | null;
+          assignedZoneIds?: string[];
+          assignedZones?: ZoneRecord[];
+        }>(
+          `/api/drivers/${encodeURIComponent(driverId)}/zone`,
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        ),
+  getZoneAlerts: () =>
+    useSb()
+      ? sbGetZoneAlerts()
+      : request<ZoneOutAlertRecord[]>('/api/zone-alerts'),
   resolveZoneAlert: (id: string) =>
-    request<ZoneOutAlertRecord>(`/api/zone-alerts/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ status: 'Resolved' }),
-    }),
-  getAppRelease: () => request<AppReleaseConfig>('/api/app-release'),
+    useSb()
+      ? sbResolveZoneAlert(id)
+      : request<ZoneOutAlertRecord>(`/api/zone-alerts/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status: 'Resolved' }),
+        }),
+  getAppRelease: () =>
+    useSb()
+      ? sbGetAppRelease()
+      : request<AppReleaseConfig>('/api/app-release'),
   publishAppRelease: (payload: AppReleaseConfig) =>
-    request<AppReleaseConfig>('/api/app-release', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    useSb()
+      ? sbPublishAppRelease(payload)
+      : request<AppReleaseConfig>('/api/app-release', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
   uploadAppReleaseApk: async (file: File) => {
     const fd = new FormData();
     fd.append('file', file);

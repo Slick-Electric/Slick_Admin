@@ -2200,8 +2200,8 @@ app.patch('/api/driver-requests/:id', async (req, res) => {
   const reqId = String(req.params.id || '').trim();
   const body = req.body || {};
   const allowed = ['Pending', 'Approved', 'Scheduled', 'In Progress', 'Completed', 'Rejected'];
-  const status = String(body.status || '').trim();
-  if (!allowed.includes(status)) {
+  const status = body.status !== undefined ? String(body.status || '').trim() : undefined;
+  if (status !== undefined && !allowed.includes(status)) {
     return res.status(400).json({ error: 'Invalid status value.' });
   }
   const current = await loadAllDriverRequests(db);
@@ -2212,7 +2212,7 @@ app.patch('/api/driver-requests/:id', async (req, res) => {
   const ts = nowIso();
   const updated = {
     ...current[idx],
-    status,
+    status: status ?? current[idx].status,
     adminNote: body.adminNote !== undefined ? String(body.adminNote || '').trim() || undefined : current[idx].adminNote,
     scheduledDate:
       body.scheduledDate !== undefined
@@ -2230,6 +2230,31 @@ app.patch('/api/driver-requests/:id', async (req, res) => {
       body.assignedAgentPhone !== undefined
         ? String(body.assignedAgentPhone || '').trim() || undefined
         : current[idx].assignedAgentPhone,
+    odoStage: body.odoStage !== undefined ? body.odoStage : current[idx].odoStage,
+    beforeOdoPhotoUrl:
+      body.beforeOdoPhotoUrl !== undefined
+        ? body.beforeOdoPhotoUrl
+        : current[idx].beforeOdoPhotoUrl,
+    beforeOdoKm:
+      body.beforeOdoKm !== undefined ? body.beforeOdoKm : current[idx].beforeOdoKm,
+    beforeOdoSubmittedAt:
+      body.beforeOdoSubmittedAt !== undefined
+        ? body.beforeOdoSubmittedAt
+        : current[idx].beforeOdoSubmittedAt,
+    afterOdoPhotoUrl:
+      body.afterOdoPhotoUrl !== undefined
+        ? body.afterOdoPhotoUrl
+        : current[idx].afterOdoPhotoUrl,
+    afterOdoKm:
+      body.afterOdoKm !== undefined ? body.afterOdoKm : current[idx].afterOdoKm,
+    afterOdoSubmittedAt:
+      body.afterOdoSubmittedAt !== undefined
+        ? body.afterOdoSubmittedAt
+        : current[idx].afterOdoSubmittedAt,
+    deductedAmountInr:
+      body.deductedAmountInr !== undefined
+        ? body.deductedAmountInr
+        : current[idx].deductedAmountInr,
     reviewedAt: ts,
     updatedAt: ts,
   };
