@@ -99,15 +99,33 @@ export async function sbUploadMediaFile(
   const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
   const storagePath = `${assetId}/${slot}-${Date.now()}-${safeName}`;
 
+  const resolvedMime =
+    file.type ||
+    (/\.(mov|qt)$/i.test(file.name)
+      ? 'video/quicktime'
+      : /\.webm$/i.test(file.name)
+        ? 'video/webm'
+        : /\.mp4$/i.test(file.name)
+          ? 'video/mp4'
+          : 'application/octet-stream');
+
   onProgress?.(20);
   const { error: uploadErr } = await sb.storage.from(bucket).upload(storagePath, file, {
-    contentType: file.type,
+    contentType: resolvedMime,
     upsert: false,
   });
-  if (uploadErr) throw new Error(uploadErr.message);
+  if (uploadErr) {
+    const msg = uploadErr.message || 'Upload failed';
+    if (/maximum allowed size|too large|payload too large|entity too large/i.test(msg)) {
+      throw new Error(
+        `Supabase Storage rejected this ${(file.size / (1024 * 1024)).toFixed(1)} MB file (${msg}). Raise the limit in Supabase Dashboard → Storage → Settings (Pro plan), or compress the video below 50 MB on the Free plan.`
+      );
+    }
+    throw new Error(msg);
+  }
   onProgress?.(80);
 
-  const mimeType = file.type || 'application/octet-stream';
+  const mimeType = resolvedMime;
   const mediaType: MediaRecord['mediaType'] = mimeType.startsWith('video/')
     ? 'video'
     : mimeType.startsWith('image/')

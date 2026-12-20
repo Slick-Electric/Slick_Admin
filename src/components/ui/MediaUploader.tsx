@@ -54,7 +54,7 @@ export const SlotDropzone: React.FC<{
     acceptKind === 'image'
       ? 'image/jpeg,image/png,image/webp'
       : acceptKind === 'video'
-      ? 'video/mp4,video/quicktime,video/webm'
+      ? 'video/mp4,video/quicktime,video/webm,video/*'
       : 'application/pdf,image/jpeg,image/png,image/webp';
 
   const handleFiles = (fileList: FileList | null) => {
@@ -83,7 +83,7 @@ export const SlotDropzone: React.FC<{
           {acceptKind === 'image'
             ? 'JPG/PNG/WEBP ≤ 10MB'
             : acceptKind === 'video'
-            ? 'MP4/MOV/WEBM ≤ 50MB'
+            ? 'MP4/MOV/WEBM ≤ 500MB'
             : 'PDF/JPG/PNG ≤ 10MB'}
         </span>
       </div>

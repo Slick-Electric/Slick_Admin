@@ -57,7 +57,11 @@ import {
   isDocUploaded,
   isDriverKycApproved,
 } from '../../utils/kyc';
-import { formatReadableDate } from '../../utils/billing';
+import {
+  calculateDriverSubscription,
+  formatReadableDate,
+  todayYmd,
+} from '../../utils/billing';
 import {
   ConfirmModal,
   EmptyState,
@@ -68,6 +72,7 @@ import {
 } from '../ui/Common';
 import { DriverEditView } from './DriverEditView';
 import { DriverOnboardingFlow } from './DriverOnboardingFlow';
+import { PlanPreviewSelector } from './DriverSubscriptionSection';
 import { ZoneMapPreview } from '../zones/ZoneMapPreview';
 
 interface DriverManagementViewProps {
@@ -155,6 +160,14 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
   const [detailTab, setDetailTab] = useState<
     'vehicle' | 'subscription' | 'deposit' | 'profile'
   >('vehicle');
+  const [driverStageTab, setDriverStageTab] = useState<'onboarding' | 'billing'>('onboarding');
+  const [convertTarget, setConvertTarget] = useState<Driver | null>(null);
+  const [convertPlanId, setConvertPlanId] = useState<string>('');
+  const [convertStartMode, setConvertStartMode] = useState<'today' | 'custom'>('today');
+  const [convertCustomDate, setConvertCustomDate] = useState<string>(() => todayYmd());
+  const [convertProration, setConvertProration] = useState<'prorated' | 'full_cycle'>('prorated');
+  const [converting, setConverting] = useState(false);
+  const [convertError, setConvertError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [companyFilter, setCompanyFilter] = useState('ALL');
@@ -307,9 +320,66 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
     [drivers]
   );
 
+  const onboardingDrivers = useMemo(
+    () => drivers.filter((d) => !d.subscription),
+    [drivers]
+  );
+  const billingDrivers = useMemo(
+    () => drivers.filter((d) => Boolean(d.subscription)),
+    [drivers]
+  );
+
+  const openConvertToBilling = (d: Driver) => {
+    const active = subscriptionPlans.filter((p) => p.isActive !== false);
+    setConvertTarget(d);
+    setConvertPlanId(active[0]?.id || subscriptionPlans[0]?.id || '');
+    setConvertStartMode('today');
+    setConvertCustomDate(todayYmd());
+    setConvertProration('prorated');
+    setConvertError(null);
+  };
+
+  const handleConfirmConvertToBilling = async () => {
+    if (!convertTarget) return;
+    const plan = subscriptionPlans.find((p) => p.id === convertPlanId);
+    if (!plan) {
+      setConvertError('Please select a subscription plan to start billing.');
+      return;
+    }
+    setConverting(true);
+    setConvertError(null);
+    try {
+      const builtSub = calculateDriverSubscription({
+        plan,
+        startDateMode: convertStartMode,
+        startDate: convertStartMode === 'custom' ? convertCustomDate : todayYmd(),
+        prorationMode: convertProration,
+      });
+      await api.assignDriverSubscription(convertTarget.id, {
+        subscription: builtSub,
+        mobileNumber: convertTarget.mobileNumber,
+      });
+      const convertedName = convertTarget.fullName;
+      setConvertTarget(null);
+      setDriverStageTab('billing');
+      setSavedBanner(
+        `${convertedName} converted to Billing Driver (${plan.name}). Billing cycle started from ${formatReadableDate(builtSub.cycleStartDate)}.`
+      );
+      await onRefresh();
+    } catch (err) {
+      setConvertError(
+        err instanceof Error ? err.message : 'Failed to convert driver to billing.'
+      );
+    } finally {
+      setConverting(false);
+    }
+  };
+
   const filteredDrivers = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return drivers.filter((d) => {
+    const baseList =
+      driverStageTab === 'onboarding' ? onboardingDrivers : billingDrivers;
+    return baseList.filter((d) => {
       if (statusFilter !== 'ALL' && d.applicationStatus !== statusFilter) return false;
       const comp =
         d.deliveryCompany === 'Other' ? d.otherCompanyName : d.deliveryCompany;
@@ -323,7 +393,7 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
         (d.workingCity || d.city || '').toLowerCase().includes(q)
       );
     });
-  }, [drivers, search, statusFilter, companyFilter]);
+  }, [driverStageTab, onboardingDrivers, billingDrivers, search, statusFilter, companyFilter]);
 
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
@@ -1895,9 +1965,19 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                 />
               </div>
             ) : (
-              <div className="rounded-xl bg-slate-50 px-4 py-6 text-center text-xs text-slate-500">
-                No subscription plan assigned yet. Click{' '}
-                <strong>Edit Driver</strong> to assign a plan.
+              <div className="rounded-xl bg-slate-50 px-4 py-6 text-center space-y-3">
+                <p className="text-xs text-slate-600">
+                  This driver is still in <strong>Onboarding</strong> — no billing has started yet.
+                  Approve their KYC documents, then click below to convert them to a Billing Driver.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => openConvertToBilling(selectedDriver)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-extrabold"
+                >
+                  <CreditCard className="w-3.5 h-3.5" />
+                  Make Billing Driver
+                </button>
               </div>
             )}
           </div>
@@ -2690,6 +2770,40 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
         </button>
       </div>
 
+      {/* Separate Tabs: Onboarding Drivers (No Billing) vs Billing Drivers */}
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setDriverStageTab('onboarding')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-extrabold border transition-colors ${
+            driverStageTab === 'onboarding'
+              ? 'bg-[#C8F23A] border-[#C8F23A] text-slate-950'
+              : 'bg-white border-slate-200 text-slate-600 hover:border-slate-900 hover:text-slate-950'
+          }`}
+        >
+          <UserPlus className="w-4 h-4" />
+          Onboarding Drivers
+          <span className="px-2 py-0.5 rounded-full bg-slate-950/10 text-[11px] font-bold">
+            {onboardingDrivers.length}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setDriverStageTab('billing')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-extrabold border transition-colors ${
+            driverStageTab === 'billing'
+              ? 'bg-[#C8F23A] border-[#C8F23A] text-slate-950'
+              : 'bg-white border-slate-200 text-slate-600 hover:border-slate-900 hover:text-slate-950'
+          }`}
+        >
+          <CreditCard className="w-4 h-4" />
+          Billing Drivers
+          <span className="px-2 py-0.5 rounded-full bg-slate-950/10 text-[11px] font-bold">
+            {billingDrivers.length}
+          </span>
+        </button>
+      </div>
+
       {/* Filters */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 rounded-2xl border border-slate-200 bg-white shadow-2xs p-4">
         <div className="lg:col-span-2 relative">
@@ -2722,10 +2836,24 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
       {filteredDrivers.length === 0 ? (
         <EmptyState
           icon={<Users className="w-6 h-6" />}
-          title="No drivers registered"
-          description="Launch the 7-step mobile-first New Driver Onboarding flow to register a delivery partner and sync them with the JBD Smart BMS app."
-          actionLabel="+ New Driver Onboarding"
-          onAction={() => setViewMode('onboarding')}
+          title={
+            driverStageTab === 'onboarding'
+              ? 'No onboarding drivers pending conversion'
+              : 'No billing drivers yet'
+          }
+          description={
+            driverStageTab === 'onboarding'
+              ? 'New drivers created through Onboarding appear here with no billing started until you approve documents and convert them.'
+              : 'Approve a driver in Onboarding Drivers and click "Make Billing Driver" to start their billing.'
+          }
+          actionLabel={
+            driverStageTab === 'onboarding' ? '+ New Driver Onboarding' : 'View Onboarding Drivers'
+          }
+          onAction={() =>
+            driverStageTab === 'onboarding'
+              ? setViewMode('onboarding')
+              : setDriverStageTab('onboarding')
+          }
         />
       ) : (
         <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs overflow-hidden">
@@ -2838,7 +2966,18 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
                         <StatusBadge status={d.applicationStatus} />
                       </td>
                       <td className="py-3.5 px-4">
-                        <div className="flex items-center justify-end gap-1">
+                        <div className="flex items-center justify-end gap-1.5">
+                          {!d.subscription && (
+                            <button
+                              type="button"
+                              onClick={() => openConvertToBilling(d)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-[11px] font-extrabold whitespace-nowrap"
+                              title="Assign plan and start billing"
+                            >
+                              <CreditCard className="w-3.5 h-3.5" />
+                              Make Billing Driver
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
@@ -2890,6 +3029,94 @@ export const DriverManagementView: React.FC<DriverManagementViewProps> = ({
         onConfirm={handleConfirmDelete}
         onCancel={() => setDeleteTarget(null)}
       />
+
+      {convertTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 backdrop-blur-xs p-4"
+          onClick={() => !converting && setConvertTarget(null)}
+        >
+          <div
+            className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-950">
+                  Make Billing Driver
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {convertTarget.fullName} ({convertTarget.slickDriverId}) •{' '}
+                  {convertTarget.mobileNumber}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={converting}
+                onClick={() => setConvertTarget(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-900"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {(() => {
+              const prog = getKycApprovalProgress(convertTarget);
+              return !isDriverKycApproved(convertTarget) ? (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>
+                    KYC Documents: <strong>{prog.verifiedCount} / {prog.requiredCount} Verified</strong>.
+                    You can still convert now or approve documents first in Edit Driver.
+                  </span>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800 flex items-center gap-2 font-semibold">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  All KYC documents approved ({prog.verifiedCount} / {prog.requiredCount} Verified). Ready to start billing!
+                </div>
+              );
+            })()}
+
+            <PlanPreviewSelector
+              plans={subscriptionPlans}
+              selectedPlanId={convertPlanId}
+              onSelectPlanId={setConvertPlanId}
+              startDateMode={convertStartMode}
+              onStartDateModeChange={setConvertStartMode}
+              customStartDate={convertCustomDate}
+              onCustomStartDateChange={setConvertCustomDate}
+              prorationMode={convertProration}
+              onProrationModeChange={setConvertProration}
+            />
+
+            {convertError && (
+              <p className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                {convertError}
+              </p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={converting}
+                onClick={() => setConvertTarget(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={converting || !convertPlanId}
+                onClick={() => void handleConfirmConvertToBilling()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C8F23A] hover:bg-[#bef024] text-slate-950 text-xs font-extrabold disabled:opacity-50"
+              >
+                <CreditCard className="w-3.5 h-3.5" />
+                {converting ? 'Starting Billing...' : 'Convert & Start Billing'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

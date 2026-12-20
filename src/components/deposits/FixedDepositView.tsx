@@ -156,9 +156,14 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
     }
   };
 
+  const billingDrivers = useMemo(
+    () => drivers.filter((d) => Boolean(d.subscription)),
+    [drivers]
+  );
+
   const filteredDrivers = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return drivers.filter((d) => {
+    return billingDrivers.filter((d) => {
       const st = d.depositStatus || 'Pending';
       if (statusFilter !== 'ALL' && st !== statusFilter) return false;
       if (!q) return true;
@@ -169,15 +174,15 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
         d.mobileNumber.toLowerCase().includes(q)
       );
     });
-  }, [drivers, search, statusFilter]);
+  }, [billingDrivers, search, statusFilter]);
 
-  const paidDrivers = drivers.filter((d) => d.depositStatus === 'Paid');
+  const paidDrivers = billingDrivers.filter((d) => d.depositStatus === 'Paid');
   const totalCollected = paidDrivers.reduce(
     (sum, d) => sum + Number(d.depositAmountInr ?? settings.fixedAmountInr),
     0
   );
-  const pendingCount = drivers.filter((d) => (d.depositStatus || 'Pending') === 'Pending').length;
-  const skippedCount = drivers.filter((d) => d.depositStatus === 'Skipped').length;
+  const pendingCount = billingDrivers.filter((d) => (d.depositStatus || 'Pending') === 'Pending').length;
+  const skippedCount = billingDrivers.filter((d) => d.depositStatus === 'Skipped').length;
 
   const handleCancelDepositEdit = () => {
     setAmountInput(String(settings.fixedAmountInr ?? 5000));

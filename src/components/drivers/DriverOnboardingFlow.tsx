@@ -734,28 +734,15 @@ export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
 
   const handleFinalSubmit = async () => {
     setStepError(null);
-    if (activePlans.length > 0 && !draft.selectedPlanId) {
-      setStepError('Please select a subscription plan before submitting.');
-      return;
-    }
     if (!draft.acceptedTerms || !draft.acceptedPrivacy) {
       setStepError('Please accept both Terms & Conditions and Privacy Policy before submitting.');
       return;
     }
     setSubmitting(true);
     try {
-      const chosenPlan = activePlans.find((p) => p.id === draft.selectedPlanId) || null;
-      const builtSubscription = chosenPlan
-        ? calculateDriverSubscription({
-            plan: chosenPlan,
-            startDateMode: draft.planStartDateMode || 'today',
-            startDate:
-              (draft.planStartDateMode || 'today') === 'custom'
-                ? draft.planCustomStartDate || todayYmd()
-                : todayYmd(),
-            prorationMode: draft.planProrationMode || 'prorated',
-          })
-        : null;
+      // Onboarding does NOT start billing automatically.
+      // Admin reviews/approves KYC documents in "Onboarding Drivers", then clicks "Make Billing Driver".
+      const builtSubscription = null;
 
       const payload: Partial<Driver> = {
         fullName: draft.fullName.trim(),
@@ -2286,27 +2273,15 @@ export const DriverOnboardingFlow: React.FC<DriverOnboardingFlowProps> = ({
             </div>
           ))}
 
-          {/* Subscription Plan Selection during Onboarding */}
-          <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
-            <div>
-              <h4 className="text-xs font-bold uppercase tracking-wider text-[#3F6212]">
-                Subscription Plan Selection {activePlans.length > 0 ? '*' : ''}
-              </h4>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Choose the driver&apos;s Daily, Weekly, or Monthly billing plan before submitting.
-              </p>
-            </div>
-            <PlanPreviewSelector
-              plans={subscriptionPlans}
-              selectedPlanId={draft.selectedPlanId || ''}
-              onSelectPlanId={(planId) => updateDraft({ selectedPlanId: planId })}
-              startDateMode={draft.planStartDateMode || 'today'}
-              onStartDateModeChange={(mode) => updateDraft({ planStartDateMode: mode })}
-              customStartDate={draft.planCustomStartDate || todayYmd()}
-              onCustomStartDateChange={(date) => updateDraft({ planCustomStartDate: date })}
-              prorationMode={draft.planProrationMode || 'prorated'}
-              onProrationModeChange={(mode) => updateDraft({ planProrationMode: mode })}
-            />
+          {/* Onboarding-only notice (no billing until converted) */}
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 p-4 space-y-1">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-900">
+              Billing Starts After KYC Approval
+            </h4>
+            <p className="text-xs text-emerald-800 leading-relaxed">
+              This driver will be saved under <strong>Onboarding Drivers</strong> with <strong>no active billing</strong>.
+              Once you review and approve their documents, click <strong>Make Billing Driver</strong> in Driver Management to assign a plan and start billing.
+            </p>
           </div>
 
           <div className="space-y-3 pt-2">
