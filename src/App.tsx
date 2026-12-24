@@ -22,6 +22,7 @@ import {
   PlugZap,
   RefreshCw,
   Settings,
+  ShieldCheck,
   Smartphone,
   Upload,
   User,
@@ -36,6 +37,7 @@ import type {
   DepositSettings,
   Driver,
   DriverRequestRecord,
+  StaffAccount,
   SubscriptionPlan,
   TermsSettings,
   Vehicle,
@@ -61,6 +63,7 @@ import { DriverManagementView } from './components/drivers/DriverManagementView'
 import { FixedDepositView } from './components/deposits/FixedDepositView';
 import { TermsSettingsView } from './components/terms/TermsSettingsView';
 import { ServiceLeaveRequestsView } from './components/requests/ServiceLeaveRequestsView';
+import { StaffAccountsView } from './components/staff/StaffAccountsView';
 import { ZoneManagementView } from './components/zones/ZoneManagementView';
 import { ZoneAlertsView } from './components/zones/ZoneAlertsView';
 
@@ -75,6 +78,7 @@ type SidebarSection =
   | 'zones'
   | 'zone-alerts'
   | 'requests'
+  | 'staff'
   | 'terms'
   | 'settings';
 
@@ -95,6 +99,7 @@ export function App() {
       saved === 'zones' ||
       saved === 'zone-alerts' ||
       saved === 'requests' ||
+      saved === 'staff' ||
       saved === 'deposits' ||
       saved === 'deductions' ||
       saved === 'terms' ||
@@ -147,6 +152,7 @@ export function App() {
   const [apkUploading, setApkUploading] = useState(false);
   const [releaseNotice, setReleaseNotice] = useState<string | null>(null);
   const [driverRequests, setDriverRequests] = useState<DriverRequestRecord[]>([]);
+  const [staffAccounts, setStaffAccounts] = useState<StaffAccount[]>([]);
   const [subscriptionPlans, setSubscriptionPlans] = useState<SubscriptionPlan[]>([]);
   const [termsSettings, setTermsSettings] = useState<TermsSettings>({
     id: 'terms_conditions',
@@ -176,7 +182,7 @@ export function App() {
         api.reconcileRazorpayDeposits().catch(() => null),
         new Promise((resolve) => setTimeout(resolve, 2500)),
       ]);
-      const [v, c, b, a, d, dep, plans, terms, reqs, zoneStore, zAlerts] = await Promise.all([
+      const [v, c, b, a, d, dep, plans, terms, reqs, zoneStore, zAlerts, staffList] = await Promise.all([
         api.getVehicles(),
         api.getChargers(),
         api.getBatteries(),
@@ -196,13 +202,7 @@ export function App() {
           assignments: {} as Record<string, string | string[]>,
         })),
         api.getZoneAlerts().catch(() => [] as ZoneOutAlertRecord[]),
-        api.getAppRelease().catch(() => ({
-          versionName: '1.0.0',
-          versionCode: 1,
-          apkUrl: '',
-          releaseNotes: '',
-          mandatory: true,
-        })),
+        api.getStaffAccounts().catch(() => [] as StaffAccount[]),
       ]);
       const toZoneIdList = (val?: string | string[] | null): string[] => {
         if (Array.isArray(val)) return val.map((x) => String(x || '').trim()).filter(Boolean);
@@ -252,6 +252,7 @@ export function App() {
       setSubscriptionPlans(plans);
       setTermsSettings(terms);
       setDriverRequests(reqs);
+      setStaffAccounts(staffList);
       setAppRelease(
         (await api.getAppRelease().catch(() => null)) || {
           versionName: '1.0.0',
@@ -449,9 +450,11 @@ export function App() {
                     ? 'Zones • Alerts'
                     : section === 'requests'
                       ? 'Service & Leave Requests'
-                      : section === 'terms'
-                        ? 'Terms & Conditions'
-                        : 'Settings';
+                      : section === 'staff'
+                        ? 'Staff Accounts'
+                        : section === 'terms'
+                          ? 'Terms & Conditions'
+                          : 'Settings';
 
   const navigateSidebar = (target: SidebarSection) => {
     if (target === 'vehicles' || target === 'batteries' || target === 'chargers') {
@@ -677,6 +680,15 @@ export function App() {
               key: 'requests',
               label: 'Service & Leave',
               icon: <ClipboardList className="w-4 h-4" />,
+            },
+            isCollapsed
+          )}
+
+          {renderNavButton(
+            {
+              key: 'staff',
+              label: 'Staff Accounts',
+              icon: <ShieldCheck className="w-4 h-4" />,
             },
             isCollapsed
           )}
@@ -1058,6 +1070,13 @@ export function App() {
                   requests={driverRequests}
                   drivers={drivers}
                   subscriptionPlans={subscriptionPlans}
+                  onRefresh={refreshAll}
+                />
+              )}
+
+              {section === 'staff' && (
+                <StaffAccountsView
+                  staffAccounts={staffAccounts}
                   onRefresh={refreshAll}
                 />
               )}

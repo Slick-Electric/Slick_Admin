@@ -513,3 +513,15 @@ export interface AppReleaseConfig {
   mandatory?: boolean;
   publishedAt?: string;
 }
+
+export interface StaffAccount {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  phone?: string;
+  status: 'Active' | 'Inactive';
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt?: string;
+}

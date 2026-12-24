@@ -17,6 +17,7 @@ import type {
   DriverUpdatePayload,
   MediaRecord,
   PlanFrequency,
+  StaffAccount,
   SubscriptionPlan,
   SyncedDriverPayload,
   TermsSettings,
@@ -2268,4 +2269,113 @@ export async function sbPublishAppRelease(
   });
   if (error) throw new Error(error.message);
   return saved;
+}
+
+// ============================================================================
+// STAFF ACCOUNTS (stored in deposit_settings row id = 'staff_accounts')
+// ============================================================================
+const STAFF_ACCOUNTS_ROW_ID = 'staff_accounts';
+
+export async function sbGetStaffAccounts(): Promise<StaffAccount[]> {
+  const sb = assertSupabase();
+  const { data, error } = await sb
+    .from('deposit_settings')
+    .select('instructions')
+    .eq('id', STAFF_ACCOUNTS_ROW_ID)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (data?.instructions) {
+    try {
+      const parsed = JSON.parse(String(data.instructions));
+      if (Array.isArray(parsed)) return parsed as StaffAccount[];
+    } catch {
+      // Fallback below
+    }
+  }
+  return [];
+}
+
+async function sbSaveStaffAccounts(list: StaffAccount[]): Promise<void> {
+  const sb = assertSupabase();
+  const nowIso = new Date().toISOString();
+  const { error } = await sb.from('deposit_settings').upsert({
+    id: STAFF_ACCOUNTS_ROW_ID,
+    fixed_amount_inr: list.length,
+    title: 'Slick Staff Accounts',
+    upi_id: null,
+    instructions: JSON.stringify(list),
+    require_before_assignment: false,
+    updated_at: nowIso,
+  });
+  if (error) throw new Error(error.message);
+}
+
+export async function sbCreateStaffAccount(payload: {
+  name: string;
+  email: string;
+  role: string;
+  phone?: string;
+  status?: 'Active' | 'Inactive';
+}): Promise<StaffAccount> {
+  const email = String(payload.email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error('Valid email address is required.');
+  }
+  const name = String(payload.name || '').trim();
+  if (!name) throw new Error('Staff name is required.');
+  const list = await sbGetStaffAccounts();
+  if (list.some((s) => s.email.toLowerCase() === email)) {
+    throw new Error('A staff account with this email already exists.');
+  }
+  const nowIso = new Date().toISOString();
+  const record: StaffAccount = {
+    id: `stf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    name,
+    email,
+    role: String(payload.role || 'Field Staff').trim() || 'Field Staff',
+    phone: String(payload.phone || '').trim() || undefined,
+    status: payload.status === 'Inactive' ? 'Inactive' : 'Active',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  await sbSaveStaffAccounts([record, ...list]);
+  return record;
+}
+
+export async function sbUpdateStaffAccount(
+  id: string,
+  payload: Partial<Pick<StaffAccount, 'name' | 'email' | 'role' | 'phone' | 'status'>>
+): Promise<StaffAccount> {
+  const list = await sbGetStaffAccounts();
+  const idx = list.findIndex((s) => s.id === id);
+  if (idx === -1) throw new Error('Staff account not found.');
+  const nextEmail =
+    payload.email !== undefined
+      ? String(payload.email).trim().toLowerCase()
+      : list[idx].email;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) {
+    throw new Error('Valid email address is required.');
+  }
+  if (list.some((s, i) => i !== idx && s.email.toLowerCase() === nextEmail)) {
+    throw new Error('Another staff account already uses this email.');
+  }
+  const updated: StaffAccount = {
+    ...list[idx],
+    name: payload.name !== undefined ? String(payload.name).trim() : list[idx].name,
+    email: nextEmail,
+    role: payload.role !== undefined ? String(payload.role).trim() || 'Field Staff' : list[idx].role,
+    phone: payload.phone !== undefined ? String(payload.phone).trim() || undefined : list[idx].phone,
+    status: payload.status ?? list[idx].status,
+    updatedAt: new Date().toISOString(),
+  };
+  list[idx] = updated;
+  await sbSaveStaffAccounts(list);
+  return updated;
+}
+
+export async function sbDeleteStaffAccount(id: string): Promise<{ ok: boolean }> {
+  const list = await sbGetStaffAccounts();
+  const filtered = list.filter((s) => s.id !== id);
+  await sbSaveStaffAccounts(filtered);
+  return { ok: true };
 }

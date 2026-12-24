@@ -1787,6 +1787,305 @@ app.post('/api/email-otp/verify', (req, res) => {
 });
 
 // ============================================================================
+// STAFF ACCOUNTS & STAFF EMAIL OTP LOGIN (STRICT ALLOW-LIST)
+// ============================================================================
+const staffOtpStore = new Map();
+const STAFF_ACCOUNTS_ROW_ID = 'staff_accounts';
+
+function getSupabaseServerConfig() {
+  const url = (readDotEnvKey('VITE_SUPABASE_URL') || readDotEnvKey('SUPABASE_URL') || '').trim().replace(/\/+$/, '');
+  const key = (readDotEnvKey('SUPABASE_SERVICE_ROLE_KEY') || readDotEnvKey('VITE_SUPABASE_ANON_KEY') || readDotEnvKey('SUPABASE_ANON_KEY') || '').trim();
+  return { url, key };
+}
+
+async function readStaffAccountsServer() {
+  const { url, key } = getSupabaseServerConfig();
+  if (url && key) {
+    const res = await fetch(
+      `${url}/rest/v1/deposit_settings?id=eq.${STAFF_ACCOUNTS_ROW_ID}&select=instructions&limit=1`,
+      { headers: { apikey: key, Authorization: `Bearer ${key}` } }
+    );
+    if (!res.ok) {
+      throw new Error(`Database lookup failed (${res.status}). Unable to verify staff account.`);
+    }
+    const rows = await res.json();
+    if (Array.isArray(rows) && rows[0]?.instructions) {
+      const parsed = JSON.parse(String(rows[0].instructions));
+      if (Array.isArray(parsed)) return parsed;
+    }
+    return [];
+  }
+  const db = readDb();
+  return Array.isArray(db.staffAccounts) ? db.staffAccounts : [];
+}
+
+async function writeStaffAccountsServer(list) {
+  const { url, key } = getSupabaseServerConfig();
+  const nowStr = new Date().toISOString();
+  if (url && key) {
+    const res = await fetch(`${url}/rest/v1/deposit_settings`, {
+      method: 'POST',
+      headers: {
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify({
+        id: STAFF_ACCOUNTS_ROW_ID,
+        fixed_amount_inr: list.length,
+        title: 'Slick Staff Accounts',
+        upi_id: null,
+        instructions: JSON.stringify(list),
+        require_before_assignment: false,
+        updated_at: nowStr,
+      }),
+    });
+    if (res.ok) return;
+  }
+  const db = readDb();
+  db.staffAccounts = list;
+  writeDb(db);
+}
+
+app.get('/api/staff-accounts', async (_req, res) => {
+  try {
+    const list = await readStaffAccountsServer();
+    return res.json(list);
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load staff accounts' });
+  }
+});
+
+app.post('/api/staff-accounts', async (req, res) => {
+  try {
+    const name = String(req.body?.name || '').trim();
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const role = String(req.body?.role || 'Field Staff').trim() || 'Field Staff';
+    const phone = String(req.body?.phone || '').trim() || undefined;
+    const status = req.body?.status === 'Inactive' ? 'Inactive' : 'Active';
+    if (!name) return res.status(400).json({ error: 'Staff name is required.' });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Valid email address is required.' });
+    }
+    const list = await readStaffAccountsServer();
+    if (list.some((s) => String(s.email || '').toLowerCase() === email)) {
+      return res.status(409).json({ error: 'A staff account with this email already exists.' });
+    }
+    const nowStr = new Date().toISOString();
+    const record = {
+      id: `stf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      email,
+      role,
+      phone,
+      status,
+      createdAt: nowStr,
+      updatedAt: nowStr,
+    };
+    await writeStaffAccountsServer([record, ...list]);
+    return res.status(201).json(record);
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create staff account' });
+  }
+});
+
+app.patch('/api/staff-accounts/:id', async (req, res) => {
+  try {
+    const id = String(req.params.id || '');
+    const list = await readStaffAccountsServer();
+    const idx = list.findIndex((s) => s.id === id);
+    if (idx === -1) return res.status(404).json({ error: 'Staff account not found.' });
+    const nextEmail = req.body?.email !== undefined ? String(req.body.email).trim().toLowerCase() : list[idx].email;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) {
+      return res.status(400).json({ error: 'Valid email address is required.' });
+    }
+    if (list.some((s, i) => i !== idx && String(s.email || '').toLowerCase() === nextEmail)) {
+      return res.status(409).json({ error: 'Another staff account already uses this email.' });
+    }
+    const updated = {
+      ...list[idx],
+      name: req.body?.name !== undefined ? String(req.body.name).trim() : list[idx].name,
+      email: nextEmail,
+      role: req.body?.role !== undefined ? String(req.body.role).trim() || 'Field Staff' : list[idx].role,
+      phone: req.body?.phone !== undefined ? String(req.body.phone).trim() || undefined : list[idx].phone,
+      status: req.body?.status === 'Inactive' ? 'Inactive' : req.body?.status === 'Active' ? 'Active' : list[idx].status,
+      updatedAt: new Date().toISOString(),
+    };
+    list[idx] = updated;
+    await writeStaffAccountsServer(list);
+    return res.json(updated);
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update staff account' });
+  }
+});
+
+app.delete('/api/staff-accounts/:id', async (req, res) => {
+  try {
+    const id = String(req.params.id || '');
+    const list = await readStaffAccountsServer();
+    await writeStaffAccountsServer(list.filter((s) => s.id !== id));
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete staff account' });
+  }
+});
+
+app.post('/api/staff/otp/send', async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: 'Please enter a valid email address.' });
+  }
+  let staffList;
+  try {
+    staffList = await readStaffAccountsServer();
+  } catch (err) {
+    return res.status(503).json({
+      error: err instanceof Error ? err.message : 'Unable to reach Supabase database to verify staff account.',
+    });
+  }
+  const staff = staffList.find((s) => String(s.email || '').toLowerCase() === email);
+  if (!staff) {
+    return res.status(403).json({
+      error: 'This email is not registered as a Slick Staff account. Ask your Admin to add you in Slick Admin → Staff Accounts.',
+    });
+  }
+  if (staff.status !== 'Active') {
+    return res.status(403).json({
+      error: 'This staff account is inactive. Contact your Admin to re-enable access.',
+    });
+  }
+
+  const cfg = getEmailConfig();
+  if (cfg.provider === 'unconfigured') {
+    return res.status(400).json({
+      error: 'Email sender (Resend / SMTP) is not configured on the server yet.',
+    });
+  }
+
+  const code = String(crypto.randomInt(100000, 999999));
+  const subject = 'Slick Staff — Your Login OTP';
+  const logoPath = path.join(__dirname, 'assets', 'slick-logo.png');
+  const hasLogo = fs.existsSync(logoPath);
+  const logoBase64 = hasLogo ? fs.readFileSync(logoPath).toString('base64') : '';
+
+  const html = `
+    <div style="font-family:Inter,Arial,sans-serif;max-width:540px;margin:0 auto;padding:28px;background:#ffffff;border:1px solid #e2e8f0;border-radius:20px;">
+      <div style="margin-bottom:20px;">
+        ${
+          hasLogo
+            ? '<img src="cid:slick-logo" alt="Slick Electric" style="height:40px;width:auto;display:block;" />'
+            : '<div style="display:inline-block;background:#C8F23A;color:#0f172a;font-weight:800;padding:6px 12px;border-radius:8px;font-size:13px;">SLICK STAFF</div>'
+        }
+      </div>
+      <div style="height:2px;background:#C8F23A;margin-bottom:20px;border-radius:2px;"></div>
+      <h2 style="margin:0 0 8px;color:#0f172a;font-size:20px;font-weight:800;">Slick Staff Login Code</h2>
+      <p style="color:#475569;font-size:14px;line-height:1.6;margin:0 0 18px;">
+        Hi <strong>${staff.name}</strong>, use this 6-digit OTP to sign in to the <strong>Slick Staff</strong> app (${staff.role}):
+      </p>
+      <div style="margin:20px 0;padding:18px;background:#0f172a;border-radius:14px;text-align:center;font-size:30px;font-weight:800;letter-spacing:8px;color:#C8F23A;">
+        ${code}
+      </div>
+      <p style="color:#64748b;font-size:12px;line-height:1.5;margin:18px 0 0;">
+        This OTP expires in 10 minutes. Do not share this code with anyone.<br/>
+        Sent from ${cfg.fromAddress.replace(/[<>]/g, '')}
+      </p>
+    </div>
+  `;
+
+  try {
+    if (cfg.provider === 'resend') {
+      const rRes = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.resendApiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: cfg.fromAddress,
+          to: [email],
+          subject,
+          html,
+          ...(hasLogo
+            ? {
+                attachments: [
+                  {
+                    filename: 'slick-logo.png',
+                    content: logoBase64,
+                    content_id: 'slick-logo',
+                  },
+                ],
+              }
+            : {}),
+        }),
+      });
+      const rJson = await rRes.json();
+      if (!rRes.ok) {
+        return res.status(502).json({ error: rJson.message || 'Resend rejected the login OTP email.' });
+      }
+    } else {
+      const transporter = nodemailer.createTransport({
+        host: cfg.smtpHost,
+        port: cfg.smtpPort,
+        secure: cfg.smtpPort === 465,
+        auth: { user: cfg.smtpUser, pass: cfg.smtpPass },
+      });
+      await transporter.sendMail({
+        from: cfg.fromAddress,
+        to: email,
+        subject,
+        html,
+        ...(hasLogo ? { attachments: [{ filename: 'slick-logo.png', path: logoPath, cid: 'slick-logo' }] } : {}),
+      });
+    }
+
+    staffOtpStore.set(email, { code, expiresAt: Date.now() + 10 * 60 * 1000 });
+    return res.json({
+      ok: true,
+      message: `Login OTP sent to ${email}`,
+    });
+  } catch (err) {
+    return res.status(502).json({
+      error: err instanceof Error ? err.message : 'Failed to send staff OTP email.',
+    });
+  }
+});
+
+app.post('/api/staff/otp/verify', async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const code = String(req.body?.otp || '').trim();
+  const stored = staffOtpStore.get(email);
+  if (!stored) {
+    return res.status(400).json({ verified: false, error: 'Please request a login OTP first.' });
+  }
+  if (Date.now() > stored.expiresAt) {
+    staffOtpStore.delete(email);
+    return res.status(400).json({ verified: false, error: 'OTP expired. Please request a new OTP.' });
+  }
+  if (stored.code !== code) {
+    return res.status(400).json({ verified: false, error: 'Invalid OTP code.' });
+  }
+  staffOtpStore.delete(email);
+
+  const staffList = await readStaffAccountsServer();
+  const idx = staffList.findIndex((s) => String(s.email || '').toLowerCase() === email);
+  if (idx === -1 || staffList[idx].status !== 'Active') {
+    return res.status(403).json({
+      verified: false,
+      error: 'This staff account is no longer active. Contact your Admin.',
+    });
+  }
+  const nowStr = new Date().toISOString();
+  staffList[idx] = { ...staffList[idx], lastLoginAt: nowStr, updatedAt: nowStr };
+  await writeStaffAccountsServer(staffList);
+
+  return res.json({
+    verified: true,
+    staff: staffList[idx],
+  });
+});
+
+// ============================================================================
 // FIXED DEPOSIT SETTINGS & DRIVER DEPOSIT COLLECTION / SKIP
 // ============================================================================
 app.get('/api/deposit-settings', (_req, res) => {

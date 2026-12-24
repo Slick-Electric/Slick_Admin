@@ -11,6 +11,7 @@ import type {
   DriverUpdatePayload,
   LeaveOdoStage,
   MediaRecord,
+  StaffAccount,
   SubscriptionPlan,
   SyncedDriverPayload,
   TermsSettings,
@@ -27,6 +28,7 @@ import {
   sbCreateBattery,
   sbCreateCharger,
   sbCreateDriver,
+  sbCreateStaffAccount,
   sbCreateSubscriptionPlan,
   sbCreateVehicle,
   sbCreateZone,
@@ -35,6 +37,7 @@ import {
   sbDeleteDriver,
   sbDeleteDriverRequest,
   sbDeleteMedia,
+  sbDeleteStaffAccount,
   sbDeleteSubscriptionPlan,
   sbDeleteVehicle,
   sbDeleteZone,
@@ -45,6 +48,7 @@ import {
   sbGetDepositSettings,
   sbGetDriverRequests,
   sbGetDrivers,
+  sbGetStaffAccounts,
   sbGetSubscriptionPlans,
   sbGetSyncedDrivers,
   sbGetTermsSettings,
@@ -62,6 +66,7 @@ import {
   sbUpdateTermsSettings,
   sbUpdateDriverDeposit,
   sbUpdateDriverSubscriptionPayment,
+  sbUpdateStaffAccount,
   sbUpdateSubscriptionPlan,
   sbUpdateVehicle,
   sbUpdateZone,
@@ -653,4 +658,37 @@ export const api = {
       sizeBytes: number;
     }>;
   },
+  getStaffAccounts: () =>
+    useSb()
+      ? sbGetStaffAccounts()
+      : request<StaffAccount[]>('/api/staff-accounts'),
+  createStaffAccount: (payload: {
+    name: string;
+    email: string;
+    role: string;
+    phone?: string;
+    status?: 'Active' | 'Inactive';
+  }) =>
+    useSb()
+      ? sbCreateStaffAccount(payload)
+      : request<StaffAccount>('/api/staff-accounts', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+  updateStaffAccount: (
+    id: string,
+    payload: Partial<Pick<StaffAccount, 'name' | 'email' | 'role' | 'phone' | 'status'>>
+  ) =>
+    useSb()
+      ? sbUpdateStaffAccount(id, payload)
+      : request<StaffAccount>(`/api/staff-accounts/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        }),
+  deleteStaffAccount: (id: string) =>
+    useSb()
+      ? sbDeleteStaffAccount(id)
+      : request<{ ok: boolean }>(`/api/staff-accounts/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }),
 };
