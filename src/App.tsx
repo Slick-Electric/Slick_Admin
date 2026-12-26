@@ -764,7 +764,7 @@ export function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex">
+    <div className="min-h-dvh bg-[#F8FAFC] text-slate-900 flex">
       {/* Desktop Sidebar */}
       <aside
         className={`hidden lg:block shrink-0 bg-white border-r border-slate-200 sticky top-0 h-screen transition-all duration-200 ${
@@ -781,7 +781,7 @@ export function App() {
           onClick={() => setMobileMenuOpen(false)}
         >
           <aside
-            className="w-60 bg-white border-r border-slate-200 h-full"
+            className="w-72 max-w-[82vw] bg-white border-r border-slate-200 h-full pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
             onClick={(e) => e.stopPropagation()}
           >
             {renderSidebarContent(false)}
@@ -792,7 +792,7 @@ export function App() {
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Sticky Top Fixed Header */}
-        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200 px-4 sm:px-6 lg:px-8 py-3 flex items-center justify-between gap-4">
+        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200 px-4 sm:px-6 lg:px-8 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -949,7 +949,7 @@ export function App() {
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-24 lg:pb-8 max-w-[1440px] w-full mx-auto">
           {schemaMissing && (
             <div className="mb-5 rounded-2xl border border-[#BEF264] bg-[#F7FEE7] px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
@@ -1497,6 +1497,68 @@ export function App() {
           )}
         </main>
       </div>
+
+      {/* Mobile Native-App Bottom Navigation Bar */}
+      <nav
+        aria-label="Mobile Navigation"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] grid grid-cols-5 gap-1 shadow-[0_-4px_20px_rgba(15,23,42,0.06)]"
+      >
+        {([
+          { key: 'dashboard', label: 'Home', icon: LayoutDashboard },
+          { key: 'deposits', label: 'Billing', icon: IndianRupee },
+          { key: 'drivers', label: 'Drivers', icon: Users },
+          { key: 'vehicles', label: 'Vehicles', icon: Bike },
+        ] as const).map((tab) => {
+          const IconComp = tab.icon;
+          const active = section === tab.key;
+          return (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() => {
+                navigateSidebar(tab.key);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className={`flex flex-col items-center justify-center py-1 rounded-xl transition-colors ${
+                active ? 'text-slate-950 font-extrabold' : 'text-slate-500 font-medium'
+              }`}
+            >
+              <div
+                className={`px-3 py-1 rounded-full transition-colors ${
+                  active ? 'bg-[#C8F23A] text-slate-950' : ''
+                }`}
+              >
+                <IconComp className="w-4 h-4" />
+              </div>
+              <span className="text-[10px] mt-0.5 leading-none">{tab.label}</span>
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          onClick={() => setMobileMenuOpen(true)}
+          className={`relative flex flex-col items-center justify-center py-1 rounded-xl transition-colors ${
+            mobileMenuOpen ||
+            !(['dashboard', 'deposits', 'drivers', 'vehicles'] as string[]).includes(section)
+              ? 'text-slate-950 font-extrabold'
+              : 'text-slate-500 font-medium'
+          }`}
+        >
+          <div
+            className={`relative px-3 py-1 rounded-full ${
+              !(['dashboard', 'deposits', 'drivers', 'vehicles'] as string[]).includes(section)
+                ? 'bg-[#C8F23A] text-slate-950'
+                : ''
+            }`}
+          >
+            <Menu className="w-4 h-4" />
+            {(activeZoneAlertsCount > 0 || notifications.length > 0) && (
+              <span className="absolute top-0.5 right-2 w-2 h-2 rounded-full bg-red-600" />
+            )}
+          </div>
+          <span className="text-[10px] mt-0.5 leading-none">More</span>
+        </button>
+      </nav>
 
       {/* Supabase Setup Modal */}
       {supabaseModalOpen && (
