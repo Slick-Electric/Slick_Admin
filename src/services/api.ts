@@ -11,6 +11,7 @@ import type {
   DriverUpdatePayload,
   LeaveOdoStage,
   MediaRecord,
+  RazorpayPaymentItem,
   StaffAccount,
   SubscriptionPlan,
   SyncedDriverPayload,
@@ -691,4 +692,25 @@ export const api = {
       : request<{ ok: boolean }>(`/api/staff-accounts/${encodeURIComponent(id)}`, {
           method: 'DELETE',
         }),
+  getRazorpayPaymentHistory: async (fromUnix?: number): Promise<{ ok: boolean; items: RazorpayPaymentItem[]; mode?: string }> => {
+    const qs = fromUnix ? `?from=${encodeURIComponent(String(fromUnix))}` : '';
+    const isLocalHost =
+      typeof window !== 'undefined' &&
+      /^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
+    const urls = isLocalHost
+      ? [`${API_BASE}/api/payments/razorpay/history${qs}`, `/api/payments/razorpay/history${qs}`]
+      : [`/api/payments/razorpay/history${qs}`, `${API_BASE}/api/payments/razorpay/history${qs}`];
+    let lastErr: unknown = null;
+    for (const u of urls) {
+      try {
+        const res = await fetch(u);
+        if (!res.ok) continue;
+        const json = await res.json();
+        if (json && Array.isArray(json.items)) return json;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('Unable to load Razorpay payment history.');
+  },
 };

@@ -525,3 +525,18 @@ export interface StaffAccount {
   updatedAt: string;
   lastLoginAt?: string;
 }
+
+export interface RazorpayPaymentItem {
+  id: string;
+  orderId?: string;
+  status: string;
+  amountInr: number;
+  refundedInr: number;
+  method?: string;
+  contact?: string;
+  email?: string;
+  description?: string;
+  notes: Record<string, string>;
+  errorDescription?: string;
+  createdAtIso: string;
+}

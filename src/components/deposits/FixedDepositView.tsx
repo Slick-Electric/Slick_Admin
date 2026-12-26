@@ -16,6 +16,7 @@ import {
 import type { DepositSettings, Driver, SubscriptionPlan } from '../../types';
 import { api } from '../../services/api';
 import { FieldLabel, Input, Select, StatusBadge, Textarea, formatDate } from '../ui/Common';
+import { BillingCyclesTab, buildWeekWindows } from './BillingCyclesTab';
 import { SubscriptionPlansTab } from './SubscriptionPlansTab';
 
 interface FixedDepositViewProps {
@@ -31,7 +32,8 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
   subscriptionPlans,
   onRefresh,
 }) => {
-  const [billingTab, setBillingTab] = useState<'deposit' | 'plans'>('deposit');
+  const [billingTab, setBillingTab] = useState<'deposit' | 'cycles' | 'plans'>('deposit');
+  const [selectedCycleWeek, setSelectedCycleWeek] = useState<number | null>(null);
   const [isEditingDeposit, setIsEditingDeposit] = useState(false);
 
   const [amountInput, setAmountInput] = useState(String(settings.fixedAmountInr ?? 5000));
@@ -161,6 +163,8 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
     [drivers]
   );
 
+  const cycleWeeks = useMemo(() => buildWeekWindows(drivers), [drivers]);
+
   const filteredDrivers = useMemo(() => {
     const q = search.trim().toLowerCase();
     return billingDrivers.filter((d) => {
@@ -204,8 +208,8 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
           </p>
         </div>
 
-        {/* Billing Sub-Tabs: Security Deposit | Subscription Plans */}
-        <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1 self-start">
+        {/* Billing Sub-Tabs: Security Deposit | Billing Cycles | Subscription Plans */}
+        <div className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-white p-1 self-start">
           <button
             type="button"
             onClick={() => setBillingTab('deposit')}
@@ -220,6 +224,27 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setBillingTab('cycles')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-colors ${
+              billingTab === 'cycles'
+                ? 'bg-[#C8F23A] text-slate-950'
+                : 'text-slate-600 hover:text-slate-950'
+            }`}
+          >
+            <Calendar className="w-3.5 h-3.5" />
+            Billing Cycles
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] ${
+                billingTab === 'cycles'
+                  ? 'bg-slate-950 text-[#C8F23A]'
+                  : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {cycleWeeks.length}
+            </span>
+          </button>
+          <button
+            type="button"
             onClick={() => setBillingTab('plans')}
             className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-colors ${
               billingTab === 'plans'
@@ -227,7 +252,7 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
                 : 'text-slate-600 hover:text-slate-950'
             }`}
           >
-            <Calendar className="w-3.5 h-3.5" />
+            <CreditCard className="w-3.5 h-3.5" />
             Subscription Plans
             <span
               className={`px-1.5 py-0.5 rounded-full text-[10px] ${
@@ -242,7 +267,14 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
         </div>
       </div>
 
-      {billingTab === 'plans' ? (
+      {billingTab === 'cycles' ? (
+        <BillingCyclesTab
+          drivers={drivers}
+          subscriptionPlans={subscriptionPlans}
+          initialWeekIndex={selectedCycleWeek}
+          onRefresh={onRefresh}
+        />
+      ) : billingTab === 'plans' ? (
         <SubscriptionPlansTab
           plans={subscriptionPlans}
           drivers={drivers}
@@ -305,6 +337,60 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
           </div>
           <p className="text-3xl font-extrabold text-slate-950 mt-3">{skippedCount}</p>
           <p className="text-xs text-slate-500 mt-1.5">Allowed to proceed without deposit</p>
+        </div>
+      </div>
+
+      {/* Quick Billing Cycles Card inside Billing */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#ECFCCB] flex items-center justify-center text-[#3F6212]">
+              <Calendar className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-slate-950">Billing Cycle Overview</h3>
+              <p className="text-xs text-slate-500">
+                Select Week 1, Week 2, Week 3… to inspect expected collections, paid drivers, and reasons for unpaid bills.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedCycleWeek(null);
+              setBillingTab('cycles');
+            }}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#C8F23A] hover:bg-[#b8e427] text-slate-950 text-xs font-bold self-start sm:self-auto"
+          >
+            Open Billing Cycles →
+          </button>
+        </div>
+        <div className="mt-4 flex flex-wrap gap-2">
+          {cycleWeeks.map((w) => (
+            <button
+              key={w.index}
+              type="button"
+              onClick={() => {
+                setSelectedCycleWeek(w.index);
+                setBillingTab('cycles');
+              }}
+              className={`px-3.5 py-2 rounded-xl border text-xs font-bold transition-colors ${
+                w.isCurrent
+                  ? 'border-slate-950 bg-slate-950 text-[#C8F23A]'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              {w.label}
+              <span className={`ml-1.5 font-medium ${w.isCurrent ? 'text-slate-300' : 'text-slate-500'}`}>
+                ({w.startYmd.slice(5)} → {w.endYmd.slice(5)})
+              </span>
+              {w.isCurrent && (
+                <span className="ml-2 rounded-full bg-[#C8F23A] px-1.5 py-0.5 text-[9px] font-extrabold text-slate-950">
+                  NOW
+                </span>
+              )}
+            </button>
+          ))}
         </div>
       </div>
 

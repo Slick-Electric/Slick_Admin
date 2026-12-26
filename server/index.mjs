@@ -3906,6 +3906,44 @@ function isServerDriverKycApproved(driver) {
   return required.size > 0;
 }
 
+app.get('/api/payments/razorpay/history', async (req, res) => {
+  const { keyId, keySecret } = getRazorpayConfig();
+  if (!keyId || !keySecret) {
+    return res.status(400).json({ error: 'Razorpay credentials not configured.' });
+  }
+  try {
+    const fromParam = req.query?.from
+      ? Number(req.query.from)
+      : Math.floor(new Date('2026-12-01T00:00:00Z').getTime() / 1000);
+    const auth = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`;
+    const rzpRes = await fetch(
+      `https://api.razorpay.com/v1/payments?count=100&from=${Number.isFinite(fromParam) ? fromParam : 0}`,
+      { headers: { Authorization: auth } }
+    );
+    const json = await rzpRes.json();
+    if (!rzpRes.ok) {
+      return res.status(502).json({ error: json?.error?.description || 'Razorpay API failed.' });
+    }
+    const items = (json.items || []).map((p) => ({
+      id: String(p.id || ''),
+      orderId: p.order_id ? String(p.order_id) : undefined,
+      status: String(p.status || ''),
+      amountInr: Number(p.amount || 0) / 100,
+      refundedInr: Number(p.amount_refunded || 0) / 100,
+      method: p.method ? String(p.method) : undefined,
+      contact: p.contact ? String(p.contact) : undefined,
+      email: p.email ? String(p.email) : undefined,
+      description: p.description ? String(p.description) : undefined,
+      notes: p.notes && typeof p.notes === 'object' ? p.notes : {},
+      errorDescription: p.error_description ? String(p.error_description) : undefined,
+      createdAtIso: p.created_at ? new Date(Number(p.created_at) * 1000).toISOString() : new Date().toISOString(),
+    }));
+    return res.json({ ok: true, items, mode: keyId.startsWith('rzp_live') ? 'live' : 'test' });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to fetch Razorpay history.' });
+  }
+});
+
 app.post('/api/payments/razorpay/send-deposit-link', async (req, res) => {
   const body = req.body || {};
   const driverId = String(body.driverId || '').trim();
