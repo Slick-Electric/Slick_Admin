@@ -18,6 +18,7 @@ import {
   computePlanPriceBreakdown,
   formatReadableDate,
   getCycleScheduleLabel,
+  isTestDriver,
 } from '../../utils/billing';
 import { FieldLabel, Input, Select, StatusBadge, Textarea } from '../ui/Common';
 
@@ -241,7 +242,7 @@ export const SubscriptionPlansTab: React.FC<SubscriptionPlansTabProps> = ({
   }, [form.baseAmountInr, form.gstEnabled, form.gstPercent]);
 
   const subscribedDrivers = useMemo(
-    () => drivers.filter((d) => Boolean(d.subscription)),
+    () => drivers.filter((d) => !isTestDriver(d) && Boolean(d.subscription)),
     [drivers]
   );
 
@@ -273,6 +274,13 @@ export const SubscriptionPlansTab: React.FC<SubscriptionPlansTabProps> = ({
 
   return (
     <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold text-slate-950">Subscriptions</h1>
+        <p className="text-sm text-slate-500 mt-0.5">
+          Track drivers enrolled in each subscription plan and manage Daily, Weekly, or Monthly billing rules.
+        </p>
+      </div>
+
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
@@ -363,6 +371,9 @@ export const SubscriptionPlansTab: React.FC<SubscriptionPlansTabProps> = ({
           {plans.map((plan) => {
             const breakdown = computePlanPriceBreakdown(plan);
             const scheduleLabel = getCycleScheduleLabel(plan);
+            const planDriverCount = subscribedDrivers.filter(
+              (d) => d.subscription?.planId === plan.id
+            ).length;
             return (
               <div
                 key={plan.id}
@@ -378,15 +389,20 @@ export const SubscriptionPlansTab: React.FC<SubscriptionPlansTabProps> = ({
                         {plan.name}
                       </h3>
                     </div>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                        plan.isActive !== false
-                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                          : 'bg-slate-200 text-slate-600'
-                      }`}
-                    >
-                      {plan.isActive !== false ? 'Active' : 'Inactive'}
-                    </span>
+                    <div className="flex flex-col items-end gap-1">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          plan.isActive !== false
+                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            : 'bg-slate-200 text-slate-600'
+                        }`}
+                      >
+                        {plan.isActive !== false ? 'Active' : 'Inactive'}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-slate-950 text-[#C8F23A] text-[10px] font-bold">
+                        {planDriverCount} {planDriverCount === 1 ? 'Driver' : 'Drivers'}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="flex items-baseline gap-2">

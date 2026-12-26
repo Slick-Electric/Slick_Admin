@@ -1,34 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import {
-  AlertTriangle,
-  BatteryCharging,
-  Bell,
-  Bike,
-  CheckCircle2,
-  ChevronDown,
-  ClipboardList,
-  CreditCard,
-  Database,
-  Download,
-  FileText,
-  IndianRupee,
-  Layers,
-  LayoutDashboard,
-  Lock,
-  MapPin,
-  Menu,
-  PanelLeftClose,
-  PanelLeftOpen,
-  PlugZap,
-  RefreshCw,
-  Settings,
-  ShieldCheck,
-  Smartphone,
-  Upload,
-  User,
-  Users,
-  X,
-} from 'lucide-react';
+import { AlertTriangle, BatteryCharging, Bell, Bike, Calendar, CheckCircle2, ChevronDown, ClipboardList, CreditCard, Database, Download, FileText, IndianRupee, Layers, LayoutDashboard, Lock, MapPin, Menu, PanelLeftClose, PanelLeftOpen, PlugZap, RefreshCw, Settings, ShieldCheck, Smartphone, Upload, User, Users, Wallet, X } from 'lucide-react';
 import type {
   AppReleaseConfig,
   Battery,
@@ -60,7 +31,9 @@ import { VehiclesTab } from './components/vehicles/VehiclesTab';
 import { BatteriesTab } from './components/vehicles/BatteriesTab';
 import { ChargersTab } from './components/vehicles/ChargersTab';
 import { DriverManagementView } from './components/drivers/DriverManagementView';
+import { BillingManagementView } from './components/deposits/BillingManagementView';
 import { FixedDepositView } from './components/deposits/FixedDepositView';
+import { SubscriptionPlansTab } from './components/deposits/SubscriptionPlansTab';
 import { TermsSettingsView } from './components/terms/TermsSettingsView';
 import { ServiceLeaveRequestsView } from './components/requests/ServiceLeaveRequestsView';
 import { StaffAccountsView } from './components/staff/StaffAccountsView';
@@ -70,6 +43,8 @@ import { ZoneAlertsView } from './components/zones/ZoneAlertsView';
 type SidebarSection =
   | 'dashboard'
   | 'deposits'
+  | 'security-deposit'
+  | 'subscriptions'
   | 'deductions'
   | 'vehicles'
   | 'batteries'
@@ -101,6 +76,8 @@ export function App() {
       saved === 'requests' ||
       saved === 'staff' ||
       saved === 'deposits' ||
+      saved === 'security-deposit' ||
+      saved === 'subscriptions' ||
       saved === 'deductions' ||
       saved === 'terms' ||
       saved === 'settings' ||
@@ -434,7 +411,11 @@ export function App() {
       ? 'Dashboard'
       : section === 'deposits'
         ? 'Billing'
-        : section === 'deductions'
+        : section === 'security-deposit'
+          ? 'Security Deposit'
+          : section === 'subscriptions'
+            ? 'Subscriptions'
+            : section === 'deductions'
           ? 'Payment Deduction'
         : section === 'vehicles'
           ? 'Asset Management • Vehicles'
@@ -583,6 +564,24 @@ export function App() {
               key: 'deposits',
               label: 'Billing',
               icon: <IndianRupee className="w-4 h-4" />,
+            },
+            isCollapsed
+          )}
+
+          {renderNavButton(
+            {
+              key: 'security-deposit',
+              label: 'Security Deposit',
+              icon: <Wallet className="w-4 h-4" />,
+            },
+            isCollapsed
+          )}
+
+          {renderNavButton(
+            {
+              key: 'subscriptions',
+              label: 'Subscriptions',
+              icon: <Calendar className="w-4 h-4" />,
             },
             isCollapsed
           )}
@@ -1090,10 +1089,25 @@ export function App() {
               )}
 
               {section === 'deposits' && (
+                <BillingManagementView
+                  drivers={drivers}
+                  subscriptionPlans={subscriptionPlans}
+                  onRefresh={refreshAll}
+                />
+              )}
+
+              {section === 'security-deposit' && (
                 <FixedDepositView
                   settings={depositSettings}
                   drivers={drivers}
-                  subscriptionPlans={subscriptionPlans}
+                  onRefresh={refreshAll}
+                />
+              )}
+
+              {section === 'subscriptions' && (
+                <SubscriptionPlansTab
+                  plans={subscriptionPlans}
+                  drivers={drivers}
                   onRefresh={refreshAll}
                 />
               )}

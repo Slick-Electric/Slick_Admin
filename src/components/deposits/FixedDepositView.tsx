@@ -1,6 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  Calendar,
   CheckCircle2,
   CreditCard,
   Edit3,
@@ -13,59 +12,23 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import type { DepositSettings, Driver, RazorpayPaymentItem, SubscriptionPlan } from '../../types';
+import type { DepositSettings, Driver } from '../../types';
 import { api } from '../../services/api';
-import { isTestDriver, round2 } from '../../utils/billing';
+import { isTestDriver } from '../../utils/billing';
 import { FieldLabel, Input, Select, StatusBadge, Textarea, formatDate } from '../ui/Common';
-import {
-  BillingCyclesTab,
-  buildWeekWindows,
-  getDriverBillingSummaryMap,
-} from './BillingCyclesTab';
-import { SubscriptionPlansTab } from './SubscriptionPlansTab';
 
 interface FixedDepositViewProps {
   settings: DepositSettings;
   drivers: Driver[];
-  subscriptionPlans: SubscriptionPlan[];
   onRefresh: () => Promise<void>;
 }
 
 export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
   settings,
   drivers,
-  subscriptionPlans,
   onRefresh,
 }) => {
-  const [billingTab, setBillingTab] = useState<'deposit' | 'cycles' | 'plans'>('deposit');
   const [isEditingDeposit, setIsEditingDeposit] = useState(false);
-
-  const [rzpItems, setRzpItems] = useState<RazorpayPaymentItem[]>([]);
-  const [rzpLoading, setRzpLoading] = useState(false);
-  const [rzpError, setRzpError] = useState<string | null>(null);
-  const [rzpMode, setRzpMode] = useState<string | undefined>();
-
-  const fetchRazorpayHistory = useCallback(async () => {
-    setRzpLoading(true);
-    setRzpError(null);
-    try {
-      const res = await api.getRazorpayPaymentHistory();
-      setRzpItems(res.items || []);
-      setRzpMode(res.mode);
-    } catch (err) {
-      setRzpError(
-        err instanceof Error
-          ? `${err.message} (showing database records only)`
-          : 'Razorpay sync unavailable (showing database records only).'
-      );
-    } finally {
-      setRzpLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void fetchRazorpayHistory();
-  }, [fetchRazorpayHistory]);
 
   const [amountInput, setAmountInput] = useState(String(settings.fixedAmountInr ?? 5000));
   const [titleInput, setTitleInput] = useState(
@@ -199,13 +162,6 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
     [billingDrivers]
   );
 
-  const cycleWeeks = useMemo(() => buildWeekWindows(drivers), [drivers]);
-
-  const driverCycleSummaries = useMemo(
-    () => getDriverBillingSummaryMap(drivers, subscriptionPlans, rzpItems),
-    [drivers, subscriptionPlans, rzpItems]
-  );
-
   const filteredDrivers = useMemo(() => {
     const q = search.trim().toLowerCase();
     return billingDrivers.filter((d) => {
@@ -243,91 +199,12 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-slate-950">Billing</h1>
+          <h1 className="text-2xl font-bold text-slate-950">Security Deposit</h1>
           <p className="text-sm text-slate-500 mt-0.5">
-            Manage security deposit setup and Daily / Weekly / Monthly driver subscription plans.
+            Configure refundable driver security deposit and track driver deposit payments.
           </p>
         </div>
-
-        {/* Billing Sub-Tabs: Security Deposit | Billing Cycles | Subscription Plans */}
-        <div className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-white p-1 self-start">
-          <button
-            type="button"
-            onClick={() => setBillingTab('deposit')}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-colors ${
-              billingTab === 'deposit'
-                ? 'bg-[#C8F23A] text-slate-950'
-                : 'text-slate-600 hover:text-slate-950'
-            }`}
-          >
-            <IndianRupee className="w-3.5 h-3.5" />
-            Security Deposit
-          </button>
-          <button
-            type="button"
-            onClick={() => setBillingTab('cycles')}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-colors ${
-              billingTab === 'cycles'
-                ? 'bg-[#C8F23A] text-slate-950'
-                : 'text-slate-600 hover:text-slate-950'
-            }`}
-          >
-            <Calendar className="w-3.5 h-3.5" />
-            Billing Cycles
-            <span
-              className={`px-1.5 py-0.5 rounded-full text-[10px] ${
-                billingTab === 'cycles'
-                  ? 'bg-slate-950 text-[#C8F23A]'
-                  : 'bg-slate-100 text-slate-600'
-              }`}
-            >
-              {cycleWeeks.length}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setBillingTab('plans')}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-colors ${
-              billingTab === 'plans'
-                ? 'bg-[#C8F23A] text-slate-950'
-                : 'text-slate-600 hover:text-slate-950'
-            }`}
-          >
-            <CreditCard className="w-3.5 h-3.5" />
-            Subscription Plans
-            <span
-              className={`px-1.5 py-0.5 rounded-full text-[10px] ${
-                billingTab === 'plans'
-                  ? 'bg-slate-950 text-[#C8F23A]'
-                  : 'bg-slate-100 text-slate-600'
-              }`}
-            >
-              {subscriptionPlans.length}
-            </span>
-          </button>
-        </div>
       </div>
-
-      {billingTab === 'cycles' ? (
-        <BillingCyclesTab
-          drivers={drivers}
-          subscriptionPlans={subscriptionPlans}
-          razorpayItems={rzpItems}
-          razorpayLoading={rzpLoading}
-          razorpayError={rzpError}
-          razorpayMode={rzpMode}
-          onSyncAll={async () => {
-            await Promise.all([onRefresh(), fetchRazorpayHistory()]);
-          }}
-        />
-      ) : billingTab === 'plans' ? (
-        <SubscriptionPlansTab
-          plans={subscriptionPlans}
-          drivers={drivers}
-          onRefresh={onRefresh}
-        />
-      ) : (
-        <>
 
       {/* KPI Row */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
@@ -574,9 +451,8 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-slate-500">
                 <th className="py-3 px-4 font-semibold">Driver</th>
-                <th className="py-3 px-4 font-semibold">Deposit (₹)</th>
-                <th className="py-3 px-4 font-semibold">Deposit Status</th>
-                <th className="py-3 px-4 font-semibold">Bill Cycles</th>
+                <th className="py-3 px-4 font-semibold">Amount (₹)</th>
+                <th className="py-3 px-4 font-semibold">Status</th>
                 <th className="py-3 px-4 font-semibold">Method / Ref</th>
                 <th className="py-3 px-4 font-semibold">Paid Date</th>
                 <th className="py-3 px-4 font-semibold text-right">Actions</th>
@@ -587,7 +463,6 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
                 const isTest = isTestDriver(d);
                 const st = isTest ? 'Pending' : d.depositStatus || 'Pending';
                 const amt = d.depositAmountInr ?? settings.fixedAmountInr;
-                const cycleSum = !isTest ? driverCycleSummaries.get(d.id) : undefined;
                 return (
                   <tr key={d.id} className="hover:bg-slate-50/70">
                     <td className="py-3 px-4">
@@ -613,37 +488,6 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
                         </span>
                       ) : (
                         <StatusBadge status={st} />
-                      )}
-                    </td>
-                    <td className="py-3 px-4">
-                      {isTest ? (
-                        <span className="text-[11px] font-medium text-slate-400">
-                          No bill cycle (Testing user)
-                        </span>
-                      ) : cycleSum ? (
-                        <div className="space-y-1">
-                          <div className="font-bold text-slate-900">
-                            ₹{round2(cycleSum.totalCollectedInr).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} collected
-                            <span className="text-slate-500 font-medium">
-                              {' '}• {cycleSum.weeksCompleted} {cycleSum.weeksCompleted === 1 ? 'week' : 'weeks'} completed
-                            </span>
-                          </div>
-                          <div>
-                            <span
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                                cycleSum.currentWeekPaid
-                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                  : 'bg-amber-50 text-amber-800 border-amber-200'
-                              }`}
-                            >
-                              {cycleSum.currentWeekPaid
-                                ? 'This week Paid'
-                                : `This week Not Paid (₹${round2(cycleSum.currentWeekExpectedInr).toLocaleString('en-IN')})`}
-                            </span>
-                          </div>
-                        </div>
-                      ) : (
-                        <span className="text-slate-400">—</span>
                       )}
                     </td>
                     <td className="py-3 px-4 text-slate-600">
@@ -746,7 +590,7 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
               })}
               {filteredDrivers.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="py-8 text-center text-slate-400">
+                  <td colSpan={6} className="py-8 text-center text-slate-400">
                     No drivers match your filter.
                   </td>
                 </tr>
@@ -864,8 +708,6 @@ export const FixedDepositView: React.FC<FixedDepositViewProps> = ({
             </div>
           </div>
         </div>
-      )}
-        </>
       )}
     </div>
   );
