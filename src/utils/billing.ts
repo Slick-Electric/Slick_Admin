@@ -1,8 +1,20 @@
 import type {
+  Driver,
   DriverSubscription,
   PlanFrequency,
   SubscriptionPlan,
 } from '../types';
+
+/**
+ * SLK-DRV-0001 ("Slick") is a dedicated internal testing account:
+ * no security deposit collected and excluded from all billing cycles.
+ */
+export function isTestDriver(driver: Pick<Driver, 'slickDriverId' | 'fullName' | 'mobileNumber'>): boolean {
+  const id = (driver.slickDriverId || '').trim().toUpperCase();
+  const phone10 = (driver.mobileNumber || '').replace(/\D/g, '').slice(-10);
+  const name = (driver.fullName || '').trim().toLowerCase();
+  return id === 'SLK-DRV-0001' || phone10 === '8637618642' || name === 'slick';
+}
 
 export const WEEKDAY_NAMES = [
   'Sunday',
