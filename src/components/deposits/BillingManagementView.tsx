@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  BarChart3,
   Calendar,
   CheckCircle2,
   Clock,
@@ -425,154 +424,6 @@ interface WeekBarDatum {
   unpaidCount: number;
 }
 
-const WeeklyBarChart: React.FC<{
-  bars: WeekBarDatum[];
-  selectedWeekIdx: number | 'all';
-  onSelectWeek: (idx: number | 'all') => void;
-}> = ({ bars, selectedWeekIdx, onSelectWeek }) => {
-  const maxVal = useMemo(() => {
-    const rawMax = Math.max(
-      100,
-      ...bars.map((b) => Math.max(b.expectedInr, b.collectedInr))
-    );
-    const step = rawMax > 5000 ? 1000 : 500;
-    return Math.ceil((rawMax * 1.15) / step) * step;
-  }, [bars]);
-
-  const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => round2(maxVal * f));
-
-  if (bars.length === 0) {
-    return (
-      <div className="py-12 text-center text-xs text-slate-400">
-        No billing weeks in this month.
-      </div>
-    );
-  }
-
-  return (
-    <div className="space-y-4">
-      <div className="relative pt-4">
-        <div className="flex gap-3">
-          {/* Y-Axis */}
-          <div className="flex flex-col-reverse justify-between h-56 text-[10px] font-semibold text-slate-400 pb-1 select-none w-12 text-right pr-1 tabular-nums">
-            {ticks.map((t) => (
-              <span key={t}>
-                {t >= 1000 ? `₹${(t / 1000).toFixed(t % 1000 === 0 ? 0 : 1)}k` : `₹${t}`}
-              </span>
-            ))}
-          </div>
-
-          {/* Plot Area */}
-          <div className="relative flex-1 h-56 border-b border-slate-200 flex items-end justify-around gap-3 sm:gap-6 px-2 sm:px-6">
-            {/* Horizontal grid lines */}
-            <div className="pointer-events-none absolute inset-0 flex flex-col justify-between">
-              {ticks.slice(1).map((t) => (
-                <div key={t} className="w-full border-t border-dashed border-slate-100" />
-              ))}
-              <div />
-            </div>
-
-            {bars.map((b) => {
-              const expHeightPct = maxVal > 0 ? Math.max(4, (b.expectedInr / maxVal) * 100) : 0;
-              const colHeightPct = maxVal > 0 ? (b.collectedInr / maxVal) * 100 : 0;
-              const isSelected = selectedWeekIdx === b.week.index;
-              const isDimmed = selectedWeekIdx !== 'all' && !isSelected;
-
-              return (
-                <button
-                  key={b.week.index}
-                  type="button"
-                  onClick={() =>
-                    onSelectWeek(selectedWeekIdx === b.week.index ? 'all' : b.week.index)
-                  }
-                  className={`group relative z-10 flex-1 max-w-[140px] h-full flex flex-col items-center justify-end focus:outline-none transition-opacity ${
-                    isDimmed ? 'opacity-45 hover:opacity-85' : 'opacity-100'
-                  }`}
-                >
-                  {/* Top Value Label */}
-                  <div className="mb-1.5 text-center">
-                    <span className="block text-[11px] sm:text-xs font-extrabold text-slate-950 tabular-nums">
-                      {fmtCompactInr(b.collectedInr)}
-                    </span>
-                    <span className="block text-[10px] font-medium text-slate-400 tabular-nums">
-                      of {fmtCompactInr(b.expectedInr)}
-                    </span>
-                  </div>
-
-                  {/* Bar Track (Expected ghost + Collected fill) */}
-                  <div className="w-full max-w-[64px] h-[168px] flex items-end justify-center gap-1.5">
-                    {/* Collected Bar */}
-                    <div
-                      className={`flex-1 rounded-t-xl transition-all duration-300 relative overflow-hidden ${
-                        b.week.isCurrent
-                          ? 'bg-[#C8F23A] ring-2 ring-slate-950/15'
-                          : isSelected
-                            ? 'bg-slate-950'
-                            : 'bg-slate-900 group-hover:bg-slate-800'
-                      }`}
-                      style={{ height: `${b.collectedInr > 0 ? Math.max(5, colHeightPct) : 2}%` }}
-                      title={`${b.week.label}: Collected ${fmtInr(b.collectedInr)}`}
-                    />
-                    {/* Expected / Target Bar */}
-                    <div
-                      className="w-3 sm:w-3.5 rounded-t-lg bg-slate-200/80 transition-all duration-300"
-                      style={{ height: `${expHeightPct}%` }}
-                      title={`Expected: ${fmtInr(b.expectedInr)}`}
-                    />
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* X-Axis Week Labels & Paid Counts */}
-        <div className="flex gap-3 mt-2.5">
-          <div className="w-12" />
-          <div className="flex-1 flex justify-around gap-3 sm:gap-6 px-2 sm:px-6">
-            {bars.map((b) => {
-              const isSelected = selectedWeekIdx === b.week.index;
-              return (
-                <button
-                  key={b.week.index}
-                  type="button"
-                  onClick={() =>
-                    onSelectWeek(selectedWeekIdx === b.week.index ? 'all' : b.week.index)
-                  }
-                  className={`flex-1 max-w-[140px] rounded-xl px-2 py-1.5 text-center transition-colors ${
-                    isSelected ? 'bg-slate-100' : 'hover:bg-slate-50'
-                  }`}
-                >
-                  <div className="flex items-center justify-center gap-1.5">
-                    <span className="text-xs font-extrabold text-slate-950">{b.week.label}</span>
-                    {b.week.isCurrent && (
-                      <span className="px-1.5 py-0.5 rounded-full bg-[#ECFCCB] text-[#3F6212] text-[9px] font-extrabold">
-                        NOW
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-[10px] text-slate-500 mt-0.5">
-                    {fmtShort(b.week.startYmd)} – {fmtShort(b.week.endYmd)}
-                  </p>
-                  <span
-                    className={`inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                      b.unpaidCount === 0
-                        ? 'bg-emerald-50 text-emerald-700'
-                        : 'bg-amber-50 text-amber-800'
-                    }`}
-                  >
-                    {b.paidCount}/{b.onboardedCount} Paid
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-};
-
 export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
   drivers,
   subscriptionPlans,
@@ -955,46 +806,6 @@ export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
             )}
           </div>
         </div>
-      </div>
-
-      {/* Bar Chart Card */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-[#ECFCCB] flex items-center justify-center text-[#3F6212]">
-              <BarChart3 className="w-5 h-5" />
-            </div>
-            <div>
-              <h2 className="text-base font-bold text-slate-950">
-                Weekly Collection Chart ({fmtMonthLabel(targetYm)})
-              </h2>
-              <p className="text-xs text-slate-500">
-                Click any week bar below to inspect that week&apos;s driver payments and unpaid reasons.
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-4 text-[11px] font-semibold text-slate-600">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-3 h-3 rounded-xs bg-slate-900" />
-              Past Week Collected
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-3 h-3 rounded-xs bg-[#C8F23A] border border-slate-300" />
-              This Week Collected
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-3 h-3 rounded-xs bg-slate-200" />
-              Expected
-            </span>
-          </div>
-        </div>
-
-        <WeeklyBarChart
-          bars={monthBars}
-          selectedWeekIdx={selectedWeekFilter}
-          onSelectWeek={setSelectedWeekFilter}
-        />
       </div>
 
       {/* Bottom Weekly Driver Details Section */}
