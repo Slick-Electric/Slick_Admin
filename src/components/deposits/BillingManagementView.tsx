@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   Calendar,
   CheckCircle2,
+  ChevronRight,
   Clock,
   IndianRupee,
-  RefreshCw,
   Search,
   Users,
+  X,
   XCircle,
 } from 'lucide-react';
 import type { Driver, RazorpayPaymentItem, SubscriptionPlan } from '../../types';
@@ -25,12 +27,12 @@ import {
 } from '../../utils/billing';
 
 export interface WeekWindow {
-  index: number; // 1-based overall ("Week 1", "Week 2", ...)
-  monthWeekNum: number; // 1-based within its month
-  monthYm: string; // YYYY-MM (based on Saturday cycleEndDate)
+  index: number;
+  monthWeekNum: number;
+  monthYm: string;
   label: string;
-  startYmd: string; // Sunday
-  endYmd: string; // Saturday
+  startYmd: string;
+  endYmd: string;
   isCurrent: boolean;
   isPast: boolean;
 }
@@ -81,9 +83,9 @@ function fmtMonthLabel(ym: string): string {
   return dt.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
 }
 
-function getPreviousYm(ym: string): string {
-  const [y, m] = ym.split('-').map(Number);
-  const dt = new Date(y, (m || 1) - 2, 1);
+function getOffsetYm(baseYm: string, offsetMonths: number): string {
+  const [y, m] = baseYm.split('-').map(Number);
+  const dt = new Date(y, (m || 1) - 1 + offsetMonths, 1);
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
 }
 
@@ -163,7 +165,7 @@ function buildWeekWindows(drivers: Driver[]): WeekWindow[] {
   const rawWeeks: Array<Omit<WeekWindow, 'monthWeekNum'>> = [];
   let cursor = startSun;
   let idx = 1;
-  while (cursor <= currentSun && idx <= 26) {
+  while (cursor <= currentSun && idx <= 52) {
     const endYmd = addDaysYmd(cursor, 6);
     rawWeeks.push({
       index: idx,
@@ -414,16 +416,6 @@ function computeCycleBreakdown(
   return map;
 }
 
-interface WeekBarDatum {
-  week: WeekWindow;
-  collectedInr: number;
-  expectedInr: number;
-  balanceInr: number;
-  onboardedCount: number;
-  paidCount: number;
-  unpaidCount: number;
-}
-
 export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
   drivers,
   subscriptionPlans,
@@ -431,43 +423,62 @@ export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
 }) => {
   const today = todayYmd();
   const thisMonthYm = today.slice(0, 7);
-  const lastMonthYm = getPreviousYm(thisMonthYm);
+  const lastMonthYm = getOffsetYm(thisMonthYm, -1);
 
-  const [monthFilter, setMonthFilter] = useState<'this_month' | 'last_month'>('this_month');
-  const [selectedWeekFilter, setSelectedWeekFilter] = useState<number | 'all'>('all');
+  const monthOptions = useMemo(() => {
+    const opts: Array<{ ym: string; label: string }> = [
+      { ym: thisMonthYm, label: `This Month (${fmtMonthLabel(thisMonthYm)})` },
+      { ym: lastMonthYm, label: `Last Month (${fmtMonthLabel(lastMonthYm)})` },
+    ];
+    for (let i = 2; i < 12; i += 1) {
+      const ym = getOffsetYm(thisMonthYm, -i);
+      opts.push({ ym, label: fmtMonthLabel(ym) });
+    }
+    return opts;
+  }, [thisMonthYm, lastMonthYm]);
+
+  const [selectedMonthYm, setSelectedMonthYm] = useState<string>(thisMonthYm);
+  const [onlyThisWeek, setOnlyThisWeek] = useState<boolean>(false);
+  const [selectedDriverId, setSelectedDriverId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'paid' | 'unpaid'>('all');
   const [search, setSearch] = useState('');
 
   const [rzpItems, setRzpItems] = useState<RazorpayPaymentItem[]>([]);
-  const [rzpLoading, setRzpLoading] = useState(false);
   const [rzpError, setRzpError] = useState<string | null>(null);
   const [rzpMode, setRzpMode] = useState<string | undefined>();
 
   const fetchRazorpayHistory = useCallback(async () => {
-    setRzpLoading(true);
-    setRzpError(null);
     try {
       const res = await api.getRazorpayPaymentHistory();
       setRzpItems(res.items || []);
       setRzpMode(res.mode);
+      setRzpError(null);
     } catch (err) {
       setRzpError(
         err instanceof Error
           ? `${err.message} (showing database records only)`
-          : 'Razorpay sync unavailable (showing database records only).'
+          : 'Razorpay live check unavailable (showing database records).'
       );
-    } finally {
-      setRzpLoading(false);
     }
   }, []);
 
+  // Always auto-sync Razorpay & driver data automatically on mount, focus, and every 30s
   useEffect(() => {
     void fetchRazorpayHistory();
-  }, [fetchRazorpayHistory]);
-
-  const handleSyncAll = async () => {
-    await Promise.all([onRefresh(), fetchRazorpayHistory()]);
-  };
+    const timer = setInterval(() => {
+      void fetchRazorpayHistory();
+      void onRefresh();
+    }, 30000);
+    const onFocus = () => {
+      void fetchRazorpayHistory();
+      void onRefresh();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [fetchRazorpayHistory, onRefresh]);
 
   const allWeeks = useMemo(() => buildWeekWindows(drivers), [drivers]);
   const currentWeekObj = useMemo(
@@ -475,46 +486,18 @@ export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
     [allWeeks]
   );
 
-  const targetYm = monthFilter === 'this_month' ? thisMonthYm : lastMonthYm;
   const monthWeeks = useMemo(
-    () => allWeeks.filter((w) => w.monthYm === targetYm),
-    [allWeeks, targetYm]
+    () => allWeeks.filter((w) => w.monthYm === selectedMonthYm),
+    [allWeeks, selectedMonthYm]
   );
-
-  // Reset week selection cleanly when changing months (default to All Weeks in month, or Current Week if desired)
-  useEffect(() => {
-    if (
-      selectedWeekFilter !== 'all' &&
-      !monthWeeks.some((w) => w.index === selectedWeekFilter)
-    ) {
-      setSelectedWeekFilter('all');
-    }
-  }, [monthWeeks, selectedWeekFilter]);
 
   const breakdownMap = useMemo(
     () => computeCycleBreakdown(drivers, subscriptionPlans, rzpItems, allWeeks),
     [drivers, subscriptionPlans, rzpItems, allWeeks]
   );
 
-  const monthBars = useMemo<WeekBarDatum[]>(() => {
-    return monthWeeks.map((w) => {
-      const rows = breakdownMap.get(w.index) || [];
-      const paidCount = rows.filter((r) => r.stage === 'paid' || r.stage === 'duplicate').length;
-      return {
-        week: w,
-        collectedInr: round2(rows.reduce((s, r) => s + r.paidInr, 0)),
-        expectedInr: round2(rows.reduce((s, r) => s + r.expectedInr, 0)),
-        balanceInr: round2(rows.reduce((s, r) => s + r.balanceInr, 0)),
-        onboardedCount: rows.length,
-        paidCount,
-        unpaidCount: rows.length - paidCount,
-      };
-    });
-  }, [monthWeeks, breakdownMap]);
-
-  // Billing Drivers count (real, non-testing) + This Week Paid count
-  const realBillingDriverCount = useMemo(
-    () => drivers.filter((d) => !isTestDriver(d) && Boolean(d.subscription)).length,
+  const realBillingDrivers = useMemo(
+    () => drivers.filter((d) => !isTestDriver(d) && Boolean(d.subscription)),
     [drivers]
   );
 
@@ -530,27 +513,94 @@ export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
     };
   }, [currentWeekObj, breakdownMap]);
 
-  // KPIs reflect Selected Week (if chosen) OR full Selected Month
-  const activeBarSubset = useMemo(() => {
-    if (selectedWeekFilter === 'all') return monthBars;
-    return monthBars.filter((b) => b.week.index === selectedWeekFilter);
-  }, [monthBars, selectedWeekFilter]);
+  // All driver-week summaries (used for KPIs & selected Driver complete breakdown)
+  const scopedWeeks = useMemo(() => {
+    if (onlyThisWeek && currentWeekObj) return [currentWeekObj];
+    return monthWeeks;
+  }, [onlyThisWeek, currentWeekObj, monthWeeks]);
 
   const scopeTotals = useMemo(() => {
-    const collected = round2(activeBarSubset.reduce((s, b) => s + b.collectedInr, 0));
-    const expected = round2(activeBarSubset.reduce((s, b) => s + b.expectedInr, 0));
-    const balance = round2(activeBarSubset.reduce((s, b) => s + b.balanceInr, 0));
-    const unpaidEntries = activeBarSubset.reduce((s, b) => s + b.unpaidCount, 0);
+    let collected = 0;
+    let expected = 0;
+    let balance = 0;
+    let unpaidEntries = 0;
+    for (const w of scopedWeeks) {
+      for (const r of breakdownMap.get(w.index) || []) {
+        collected = round2(collected + r.paidInr);
+        expected = round2(expected + r.expectedInr);
+        balance = round2(balance + r.balanceInr);
+        if (r.stage === 'pending' || r.stage === 'overdue') unpaidEntries += 1;
+      }
+    }
     const pct = expected > 0 ? Math.min(100, Math.round((collected / expected) * 100)) : 0;
     return { collected, expected, balance, unpaidEntries, pct };
-  }, [activeBarSubset]);
+  }, [scopedWeeks, breakdownMap]);
 
-  // Rows displayed in table (when All Weeks selected -> show newest week first; when specific week -> show that week)
+  // Full per-driver all-time cycles map (when clicking any driver, shows ALL their cycles, paid weeks, etc.)
+  const driverAllCyclesMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        driver: Driver;
+        cycles: DriverWeekRow[];
+        totalCollected: number;
+        totalPending: number;
+        weeksPaid: number;
+        totalWeeks: number;
+        thisWeekPaid: boolean;
+      }
+    >();
+    for (const d of realBillingDrivers) {
+      const cycles: DriverWeekRow[] = [];
+      for (const w of [...allWeeks].reverse()) {
+        const match = (breakdownMap.get(w.index) || []).find((r) => r.driver.id === d.id);
+        if (match) cycles.push(match);
+      }
+      const totalCollected = round2(cycles.reduce((s, c) => s + c.paidInr, 0));
+      const totalPending = round2(cycles.reduce((s, c) => s + c.balanceInr, 0));
+      const weeksPaid = cycles.filter(
+        (c) => c.stage === 'paid' || c.stage === 'duplicate'
+      ).length;
+      const curRow = currentWeekObj
+        ? cycles.find((c) => c.week.index === currentWeekObj.index)
+        : undefined;
+      map.set(d.id, {
+        driver: d,
+        cycles,
+        totalCollected,
+        totalPending,
+        weeksPaid,
+        totalWeeks: cycles.length,
+        thisWeekPaid: Boolean(
+          curRow && (curRow.stage === 'paid' || curRow.stage === 'duplicate')
+        ),
+      });
+    }
+    return map;
+  }, [realBillingDrivers, allWeeks, breakdownMap, currentWeekObj]);
+
+  // Matching driver pills for "Search by Driver -> Click Driver"
+  const matchingDrivers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return realBillingDrivers.filter((d) => {
+      if (!q) return true;
+      return (
+        d.fullName.toLowerCase().includes(q) ||
+        d.slickDriverId.toLowerCase().includes(q) ||
+        d.mobileNumber.toLowerCase().includes(q)
+      );
+    });
+  }, [realBillingDrivers, search]);
+
+  const selectedDriverDetail = selectedDriverId
+    ? driverAllCyclesMap.get(selectedDriverId) || null
+    : null;
+
+  // Main table rows (scoped to selected month / This Week + search + status)
   const visibleRows = useMemo(() => {
-    const targetWeeks =
-      selectedWeekFilter === 'all'
-        ? [...monthWeeks].reverse()
-        : monthWeeks.filter((w) => w.index === selectedWeekFilter);
+    const targetWeeks = onlyThisWeek && currentWeekObj
+      ? [currentWeekObj]
+      : [...monthWeeks].reverse();
 
     const combined: DriverWeekRow[] = [];
     for (const w of targetWeeks) {
@@ -566,143 +616,82 @@ export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
         r.driver.fullName.toLowerCase().includes(q) ||
         r.driver.slickDriverId.toLowerCase().includes(q) ||
         r.driver.mobileNumber.toLowerCase().includes(q) ||
-        r.reason.toLowerCase().includes(q) ||
-        r.week.label.toLowerCase().includes(q)
+        r.reason.toLowerCase().includes(q)
       );
     });
-  }, [monthWeeks, selectedWeekFilter, breakdownMap, statusFilter, search]);
-
-  const selectedWeekObj =
-    selectedWeekFilter === 'all'
-      ? null
-      : monthWeeks.find((w) => w.index === selectedWeekFilter) || null;
-
-  const isViewingThisWeek =
-    Boolean(currentWeekObj && selectedWeekFilter === currentWeekObj.index);
+  }, [onlyThisWeek, currentWeekObj, monthWeeks, breakdownMap, statusFilter, search]);
 
   return (
     <div className="space-y-6">
-      {/* Unified Header + Month & Week Filter Bar */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <h1 className="text-2xl font-extrabold tracking-tight text-slate-950">Billing</h1>
-              {rzpMode && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-bold text-emerald-700">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  Razorpay {rzpMode.toUpperCase()}
-                </span>
-              )}
-            </div>
-            <p className="text-xs text-slate-500 mt-1">
-              {fmtMonthLabel(targetYm)} • {monthWeeks.length}{' '}
-              {monthWeeks.length === 1 ? 'Week' : 'Weeks'}
-              {selectedWeekObj
-                ? ` • Showing ${selectedWeekObj.label} (${fmtShort(selectedWeekObj.startYmd)} – ${fmtShortWithYear(selectedWeekObj.endYmd)})`
-                : ' • Overview across all weeks'}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            {/* Month Segmented Filter */}
-            <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setMonthFilter('this_month');
-                  setSelectedWeekFilter('all');
-                }}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                  monthFilter === 'this_month'
-                    ? 'bg-slate-950 text-[#C8F23A] shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-950'
-                }`}
-              >
-                This Month ({fmtShort(`${thisMonthYm}-01`).split(' ')[1]})
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMonthFilter('last_month');
-                  setSelectedWeekFilter('all');
-                }}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                  monthFilter === 'last_month'
-                    ? 'bg-slate-950 text-[#C8F23A] shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-950'
-                }`}
-              >
-                Last Month ({fmtShort(`${lastMonthYm}-01`).split(' ')[1]})
-              </button>
-            </div>
-
-            {/* Specific Week Select inside Filter Toolbar */}
-            {monthWeeks.length > 0 && (
-              <select
-                aria-label="Select billing week"
-                value={String(selectedWeekFilter)}
-                onChange={(e) =>
-                  setSelectedWeekFilter(
-                    e.target.value === 'all' ? 'all' : Number(e.target.value)
-                  )
-                }
-                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#C8F23A]"
-              >
-                <option value="all">All Weeks in {fmtShort(`${targetYm}-01`).split(' ')[1]}</option>
-                {monthWeeks.map((w) => (
-                  <option key={w.index} value={String(w.index)}>
-                    {w.label} ({fmtShort(w.startYmd)} – {fmtShort(w.endYmd)})
-                    {w.isCurrent ? ' • This Week' : ''}
-                  </option>
-                ))}
-              </select>
+      {/* Clean Header: Title "Billing" + Month Dropdown + This Week Toggle */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <h1 className="text-2xl font-extrabold tracking-tight text-slate-950">Billing</h1>
+            {rzpMode && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                Live Auto-Sync
+              </span>
             )}
-
-            {/* Quick "This Week" Button */}
-            {currentWeekObj && currentWeekObj.monthYm === targetYm && (
-              <button
-                type="button"
-                onClick={() =>
-                  setSelectedWeekFilter(isViewingThisWeek ? 'all' : currentWeekObj.index)
-                }
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border transition-all ${
-                  isViewingThisWeek
-                    ? 'bg-[#C8F23A] border-[#C8F23A] text-slate-950'
-                    : 'bg-white border-slate-200 text-slate-800 hover:border-slate-950'
-                }`}
-              >
-                <Calendar className="w-3.5 h-3.5" />
-                {isViewingThisWeek ? 'Showing This Week' : 'This Week'}
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => void handleSyncAll()}
-              disabled={rzpLoading}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 disabled:opacity-60"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${rzpLoading ? 'animate-spin' : ''}`} />
-              Sync
-            </button>
           </div>
         </div>
 
-        {rzpError && (
-          <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900 flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 shrink-0" />
-            {rzpError}
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <select
+            aria-label="Select billing month"
+            value={selectedMonthYm}
+            onChange={(e) => {
+              setSelectedMonthYm(e.target.value);
+              setOnlyThisWeek(false);
+            }}
+            className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-900 shadow-2xs focus:outline-none focus:ring-2 focus:ring-[#C8F23A]"
+          >
+            {monthOptions.map((opt) => (
+              <option key={opt.ym} value={opt.ym}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
+          {currentWeekObj && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedDriverId(null);
+                if (!onlyThisWeek) {
+                  setSelectedMonthYm(currentWeekObj.monthYm);
+                  setOnlyThisWeek(true);
+                } else {
+                  setOnlyThisWeek(false);
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border transition-all ${
+                onlyThisWeek
+                  ? 'bg-[#C8F23A] border-[#C8F23A] text-slate-950'
+                  : 'bg-white border-slate-200 text-slate-800 hover:border-slate-950'
+              }`}
+            >
+              <Calendar className="w-3.5 h-3.5" />
+              {onlyThisWeek ? 'Showing This Week' : 'This Week'}
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* 4 Clean KPI Cards */}
+      {rzpError && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          {rzpError}
+        </div>
+      )}
+
+      {/* 4 Executive KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-500">
-              {selectedWeekObj ? `Collected (${selectedWeekObj.label})` : `Collected (${fmtMonthLabel(targetYm).split(' ')[0]})`}
+              {onlyThisWeek ? 'Collected (This Week)' : `Collected (${fmtMonthLabel(selectedMonthYm).split(' ')[0]})`}
             </span>
             <div className="w-9 h-9 rounded-xl bg-emerald-50 flex items-center justify-center text-emerald-700">
               <IndianRupee className="w-4 h-4" />
@@ -743,16 +732,16 @@ export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
             </div>
           </div>
           <p className="text-2xl font-extrabold text-slate-950 mt-3 tabular-nums">
-            {realBillingDriverCount} Drivers
+            {realBillingDrivers.length} Drivers
           </p>
           <p className="text-xs text-slate-500 mt-1">
-            Active on billing plans (test user excluded)
+            Active on billing plans
           </p>
         </div>
 
         <div
           className={`rounded-2xl border p-5 shadow-2xs transition-colors ${
-            isViewingThisWeek
+            onlyThisWeek
               ? 'border-slate-950 bg-slate-950 text-white'
               : 'border-slate-200 bg-white text-slate-950'
           }`}
@@ -760,14 +749,14 @@ export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
           <div className="flex items-center justify-between">
             <span
               className={`text-xs font-semibold ${
-                isViewingThisWeek ? 'text-slate-300' : 'text-slate-500'
+                onlyThisWeek ? 'text-slate-300' : 'text-slate-500'
               }`}
             >
               Paid This Week
             </span>
             <div
               className={`w-9 h-9 rounded-xl flex items-center justify-center ${
-                isViewingThisWeek
+                onlyThisWeek
                   ? 'bg-[#C8F23A] text-slate-950'
                   : 'bg-[#ECFCCB] text-[#3F6212]'
               }`}
@@ -777,7 +766,7 @@ export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
           </div>
           <p
             className={`text-2xl font-extrabold mt-3 tabular-nums ${
-              isViewingThisWeek ? 'text-[#C8F23A]' : 'text-slate-950'
+              onlyThisWeek ? 'text-[#C8F23A]' : 'text-slate-950'
             }`}
           >
             {thisWeekStats.paid} / {thisWeekStats.onboarded} Paid
@@ -785,19 +774,20 @@ export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
           <div className="flex items-center justify-between gap-2 mt-1">
             <span
               className={`text-xs tabular-nums ${
-                isViewingThisWeek ? 'text-slate-300' : 'text-slate-500'
+                onlyThisWeek ? 'text-slate-300' : 'text-slate-500'
               }`}
             >
               {currentWeekObj
                 ? `${fmtShort(currentWeekObj.startYmd)}–${fmtShort(currentWeekObj.endYmd)} • ${fmtCompactInr(thisWeekStats.collected)}`
                 : 'No active week'}
             </span>
-            {currentWeekObj && !isViewingThisWeek && (
+            {currentWeekObj && !onlyThisWeek && (
               <button
                 type="button"
                 onClick={() => {
-                  setMonthFilter('this_month');
-                  setSelectedWeekFilter(currentWeekObj.index);
+                  setSelectedDriverId(null);
+                  setSelectedMonthYm(currentWeekObj.monthYm);
+                  setOnlyThisWeek(true);
                 }}
                 className="text-[11px] font-bold text-slate-950 underline hover:text-emerald-700 shrink-0"
               >
@@ -808,159 +798,308 @@ export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
         </div>
       </div>
 
-      {/* Bottom Weekly Driver Details Section */}
+      {/* Main Content Card: Search by Driver -> Click Driver OR View Month/Week Table */}
       <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs overflow-hidden">
-        <div className="p-4 sm:p-5 border-b border-slate-100 space-y-3.5">
-          {/* Separate Week Pills */}
-          {monthWeeks.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setSelectedWeekFilter('all')}
-                className={`px-3.5 py-2 rounded-xl border text-xs font-bold transition-colors ${
-                  selectedWeekFilter === 'all'
-                    ? 'border-slate-950 bg-slate-950 text-[#C8F23A]'
-                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
-                }`}
-              >
-                All Weeks ({monthWeeks.length})
-              </button>
-              {monthWeeks.map((w) => {
-                const st = monthBars.find((b) => b.week.index === w.index);
-                const active = selectedWeekFilter === w.index;
-                return (
+        <div className="p-4 sm:p-5 border-b border-slate-100 space-y-4">
+          {/* Search by Driver Bar + Status Filter */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative flex-1 max-w-md">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search by driver name, ID, or mobile..."
+                className="w-full pl-10 pr-8 py-2.5 rounded-xl border border-slate-200 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-[#C8F23A]"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            {!selectedDriverDetail && (
+              <div className="flex items-center gap-2">
+                {onlyThisWeek && (
                   <button
-                    key={w.index}
                     type="button"
-                    onClick={() => setSelectedWeekFilter(w.index)}
-                    className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-bold transition-colors ${
-                      active
-                        ? 'border-slate-950 bg-slate-950 text-[#C8F23A]'
-                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    onClick={() => setOnlyThisWeek(false)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#ECFCCB] text-[#3F6212] text-xs font-bold"
+                  >
+                    This Week Only
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+                {([
+                  ['all', 'All'],
+                  ['paid', 'Paid'],
+                  ['unpaid', 'Not Paid'],
+                ] as const).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setStatusFilter(key)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors ${
+                      statusFilter === key
+                        ? 'bg-slate-950 text-white border-slate-950'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                     }`}
                   >
-                    <span>
-                      {w.label}
-                      {w.isCurrent ? ' (This Week)' : ''}
-                    </span>
-                    <span className={`font-medium ${active ? 'text-slate-300' : 'text-slate-500'}`}>
-                      {fmtShort(w.startYmd)}–{fmtShort(w.endYmd)}
-                    </span>
-                    {st && (
-                      <span
-                        className={`px-1.5 py-0.5 rounded-full text-[10px] tabular-nums ${
-                          active ? 'bg-white/15 text-white' : 'bg-white text-slate-700'
-                        }`}
-                      >
-                        {st.paidCount}/{st.onboardedCount}
-                      </span>
-                    )}
+                    {label}
                   </button>
-                );
-              })}
-            </div>
-          )}
+                ))}
+              </div>
+            )}
+          </div>
 
-          {/* Filter & Search Row */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="font-bold text-slate-950">
-                {selectedWeekObj
-                  ? `${selectedWeekObj.label} Breakdown`
-                  : `${fmtMonthLabel(targetYm)} Breakdown`}
-              </span>
-              <span className="text-slate-400">•</span>
-              <span className="text-slate-600 font-medium">
-                {visibleRows.length} {visibleRows.length === 1 ? 'record' : 'records'}
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {([
-                ['all', 'All'],
-                ['paid', 'Paid'],
-                ['unpaid', 'Not Paid'],
-              ] as const).map(([key, label]) => (
+          {/* Clickable Drivers Strip ("Click Driver to see all their weeks, paid count, and cycles") */}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mr-1">
+              Click Driver:
+            </span>
+            {matchingDrivers.map((d) => {
+              const info = driverAllCyclesMap.get(d.id);
+              const active = selectedDriverId === d.id;
+              return (
                 <button
-                  key={key}
+                  key={d.id}
                   type="button"
-                  onClick={() => setStatusFilter(key)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors ${
-                    statusFilter === key
-                      ? 'bg-slate-950 text-white border-slate-950'
-                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  onClick={() => setSelectedDriverId(active ? null : d.id)}
+                  className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold transition-all ${
+                    active
+                      ? 'border-slate-950 bg-slate-950 text-[#C8F23A] shadow-2xs'
+                      : 'border-slate-200 bg-slate-50 text-slate-800 hover:border-slate-300 hover:bg-slate-100'
                   }`}
                 >
-                  {label}
+                  <span>{d.fullName}</span>
+                  {info && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-full text-[10px] tabular-nums ${
+                        active
+                          ? 'bg-white/15 text-white'
+                          : info.thisWeekPaid
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {info.weeksPaid}w • {fmtCompactInr(info.totalCollected)}
+                    </span>
+                  )}
                 </button>
-              ))}
-              <div className="relative w-52">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search driver or reason..."
-                  className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-[#C8F23A]"
-                />
-              </div>
-            </div>
+              );
+            })}
           </div>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                <th className="py-3 px-4">Driver</th>
-                {selectedWeekFilter === 'all' && <th className="py-3 px-4">Week</th>}
-                <th className="py-3 px-4">Days</th>
-                <th className="py-3 px-4 text-right">Expected</th>
-                <th className="py-3 px-4 text-right">Paid</th>
-                <th className="py-3 px-4">Status</th>
-                <th className="py-3 px-4">Payment / Unpaid Reason</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 text-sm">
-              {visibleRows.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={selectedWeekFilter === 'all' ? 7 : 6}
-                    className="py-12 text-center text-xs text-slate-400"
+        {/* Either Focused Single Driver Full Cycle History OR Monthly Ledger Table */}
+        {selectedDriverDetail ? (
+          <div className="p-5 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-4">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDriverId(null)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-700 hover:bg-slate-100"
                   >
-                    {monthWeeks.length === 0
-                      ? `No billing cycles recorded in ${fmtMonthLabel(targetYm)}.`
-                      : 'No onboarded driver records match this filter.'}
-                  </td>
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    All Drivers
+                  </button>
+                  <h2 className="text-lg font-extrabold text-slate-950">
+                    {selectedDriverDetail.driver.fullName}
+                  </h2>
+                  <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-[11px] font-mono text-slate-600">
+                    {selectedDriverDetail.driver.slickDriverId}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500">
+                  {selectedDriverDetail.driver.mobileNumber} • Plan:{' '}
+                  <strong>{selectedDriverDetail.driver.subscription?.planName || 'Weekly'}</strong>
+                  {selectedDriverDetail.driver.subscription?.assignedDate && (
+                    <> • Joined {fmtShortWithYear(selectedDriverDetail.driver.subscription.assignedDate)}</>
+                  )}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3 text-center">
+                <div className="rounded-xl bg-white border border-slate-200 px-3.5 py-2">
+                  <span className="block text-[10px] font-bold uppercase text-slate-400">
+                    Total Paid
+                  </span>
+                  <span className="text-sm font-extrabold text-emerald-700 tabular-nums">
+                    {fmtInr(selectedDriverDetail.totalCollected)}
+                  </span>
+                </div>
+                <div className="rounded-xl bg-white border border-slate-200 px-3.5 py-2">
+                  <span className="block text-[10px] font-bold uppercase text-slate-400">
+                    Weeks Paid
+                  </span>
+                  <span className="text-sm font-extrabold text-slate-950 tabular-nums">
+                    {selectedDriverDetail.weeksPaid} / {selectedDriverDetail.totalWeeks}
+                  </span>
+                </div>
+                <div className="rounded-xl bg-white border border-slate-200 px-3.5 py-2">
+                  <span className="block text-[10px] font-bold uppercase text-slate-400">
+                    Pending
+                  </span>
+                  <span className="text-sm font-extrabold text-amber-700 tabular-nums">
+                    {fmtInr(selectedDriverDetail.totalPending)}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto rounded-xl border border-slate-200">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    <th className="py-3 px-4">Cycle</th>
+                    <th className="py-3 px-4">Dates</th>
+                    <th className="py-3 px-4">Days</th>
+                    <th className="py-3 px-4 text-right">Expected</th>
+                    <th className="py-3 px-4 text-right">Paid</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-4">Payment Details / Reason</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-sm">
+                  {selectedDriverDetail.cycles.map((c) => {
+                    const isPaid = c.stage === 'paid' || c.stage === 'duplicate';
+                    const badgeCls =
+                      c.stage === 'paid'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : c.stage === 'duplicate'
+                          ? 'bg-purple-50 text-purple-700 border-purple-200'
+                          : c.stage === 'overdue'
+                            ? 'bg-red-50 text-red-700 border-red-200'
+                            : 'bg-amber-50 text-amber-800 border-amber-200';
+                    const badgeLabel =
+                      c.stage === 'paid'
+                        ? 'Paid'
+                        : c.stage === 'duplicate'
+                          ? `Paid ×${c.payments.length}`
+                          : c.stage === 'overdue'
+                            ? 'Overdue'
+                            : 'Not Paid';
+                    return (
+                      <tr key={c.week.index} className="hover:bg-slate-50/70">
+                        <td className="py-3.5 px-4 font-bold text-xs text-slate-950 whitespace-nowrap">
+                          Week {c.week.index}
+                          {c.week.isCurrent && (
+                            <span className="ml-2 px-1.5 py-0.5 rounded-full bg-[#ECFCCB] text-[#3F6212] text-[9px] font-extrabold">
+                              THIS WEEK
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4 text-xs text-slate-600 whitespace-nowrap">
+                          {fmtShort(c.week.startYmd)} – {fmtShortWithYear(c.week.endYmd)}
+                        </td>
+                        <td className="py-3.5 px-4 text-xs font-semibold text-slate-700 tabular-nums">
+                          {c.activeDays}/{c.totalDays}
+                        </td>
+                        <td className="py-3.5 px-4 text-right text-xs font-bold text-slate-900 tabular-nums">
+                          {fmtInr(c.expectedInr)}
+                        </td>
+                        <td
+                          className={`py-3.5 px-4 text-right text-xs font-extrabold tabular-nums ${
+                            isPaid ? 'text-emerald-700' : 'text-slate-400'
+                          }`}
+                        >
+                          {c.paidInr > 0 ? fmtInr(c.paidInr) : '₹0.00'}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border ${badgeCls}`}
+                          >
+                            {c.stage === 'overdue' ? (
+                              <XCircle className="w-3 h-3" />
+                            ) : isPaid ? (
+                              <CheckCircle2 className="w-3 h-3" />
+                            ) : (
+                              <Clock className="w-3 h-3" />
+                            )}
+                            {badgeLabel}
+                          </span>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <p
+                            className={`text-xs font-semibold ${
+                              isPaid ? 'text-slate-800' : 'text-red-700'
+                            }`}
+                          >
+                            {c.reason}
+                          </p>
+                          {c.subReason && (
+                            <p className="text-[11px] text-slate-500 mt-0.5">{c.subReason}</p>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  <th className="py-3 px-4">Driver</th>
+                  <th className="py-3 px-4">Billing Cycle</th>
+                  <th className="py-3 px-4">Days</th>
+                  <th className="py-3 px-4 text-right">Expected</th>
+                  <th className="py-3 px-4 text-right">Paid</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4">Payment Details / Reason</th>
+                  <th className="py-3 px-3" />
                 </tr>
-              ) : (
-                visibleRows.map((row) => {
-                  const isPaid = row.stage === 'paid' || row.stage === 'duplicate';
-                  const badgeCls =
-                    row.stage === 'paid'
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      : row.stage === 'duplicate'
-                        ? 'bg-purple-50 text-purple-700 border-purple-200'
-                        : row.stage === 'overdue'
-                          ? 'bg-red-50 text-red-700 border-red-200'
-                          : 'bg-amber-50 text-amber-800 border-amber-200';
-                  const badgeLabel =
-                    row.stage === 'paid'
-                      ? 'Paid'
-                      : row.stage === 'duplicate'
-                        ? `Paid ×${row.payments.length}`
-                        : row.stage === 'overdue'
-                          ? 'Overdue'
-                          : 'Not Paid';
-                  return (
-                    <tr key={`${row.week.index}-${row.driver.id}`} className="hover:bg-slate-50/70">
-                      <td className="py-3.5 px-4">
-                        <p className="font-bold text-slate-950">{row.driver.fullName}</p>
-                        <p className="text-[11px] text-slate-500 font-mono">
-                          {row.driver.slickDriverId} • {row.driver.mobileNumber}
-                        </p>
-                      </td>
-                      {selectedWeekFilter === 'all' && (
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-sm">
+                {visibleRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="py-12 text-center text-xs text-slate-400">
+                      {monthWeeks.length === 0
+                        ? `No billing cycles recorded in ${fmtMonthLabel(selectedMonthYm)}.`
+                        : 'No driver billing records match your search or filter.'}
+                    </td>
+                  </tr>
+                ) : (
+                  visibleRows.map((row) => {
+                    const isPaid = row.stage === 'paid' || row.stage === 'duplicate';
+                    const badgeCls =
+                      row.stage === 'paid'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : row.stage === 'duplicate'
+                          ? 'bg-purple-50 text-purple-700 border-purple-200'
+                          : row.stage === 'overdue'
+                            ? 'bg-red-50 text-red-700 border-red-200'
+                            : 'bg-amber-50 text-amber-800 border-amber-200';
+                    const badgeLabel =
+                      row.stage === 'paid'
+                        ? 'Paid'
+                        : row.stage === 'duplicate'
+                          ? `Paid ×${row.payments.length}`
+                          : row.stage === 'overdue'
+                            ? 'Overdue'
+                            : 'Not Paid';
+                    return (
+                      <tr
+                        key={`${row.week.index}-${row.driver.id}`}
+                        onClick={() => setSelectedDriverId(row.driver.id)}
+                        className="hover:bg-slate-50 cursor-pointer transition-colors"
+                      >
+                        <td className="py-3.5 px-4">
+                          <p className="font-bold text-slate-950">{row.driver.fullName}</p>
+                          <p className="text-[11px] text-slate-500 font-mono">
+                            {row.driver.slickDriverId} • {row.driver.mobileNumber}
+                          </p>
+                        </td>
                         <td className="py-3.5 px-4 whitespace-nowrap">
                           <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-900">
                             {row.week.label}
@@ -974,58 +1113,61 @@ export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
                             {fmtShort(row.week.startYmd)} – {fmtShort(row.week.endYmd)}
                           </p>
                         </td>
-                      )}
-                      <td className="py-3.5 px-4 text-xs font-semibold text-slate-700 tabular-nums">
-                        {row.activeDays}/{row.totalDays}
-                      </td>
-                      <td className="py-3.5 px-4 text-right text-xs font-bold text-slate-900 tabular-nums">
-                        {fmtInr(row.expectedInr)}
-                        {row.penaltyInr > 0 && (
-                          <p className="text-[10px] font-semibold text-red-600">
-                            +{fmtInr(row.penaltyInr)} pen
-                          </p>
-                        )}
-                      </td>
-                      <td
-                        className={`py-3.5 px-4 text-right text-xs font-extrabold tabular-nums ${
-                          isPaid ? 'text-emerald-700' : 'text-slate-400'
-                        }`}
-                      >
-                        {row.paidInr > 0 ? fmtInr(row.paidInr) : '₹0.00'}
-                      </td>
-                      <td className="py-3.5 px-4">
-                        <span
-                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border ${badgeCls}`}
-                        >
-                          {row.stage === 'overdue' ? (
-                            <XCircle className="w-3 h-3" />
-                          ) : isPaid ? (
-                            <CheckCircle2 className="w-3 h-3" />
-                          ) : (
-                            <Clock className="w-3 h-3" />
+                        <td className="py-3.5 px-4 text-xs font-semibold text-slate-700 tabular-nums">
+                          {row.activeDays}/{row.totalDays}
+                        </td>
+                        <td className="py-3.5 px-4 text-right text-xs font-bold text-slate-900 tabular-nums">
+                          {fmtInr(row.expectedInr)}
+                          {row.penaltyInr > 0 && (
+                            <p className="text-[10px] font-semibold text-red-600">
+                              +{fmtInr(row.penaltyInr)} pen
+                            </p>
                           )}
-                          {badgeLabel}
-                        </span>
-                      </td>
-                      <td className="py-3.5 px-4 max-w-md">
-                        <p
-                          className={`text-xs font-semibold ${
-                            isPaid ? 'text-slate-800' : 'text-red-700'
+                        </td>
+                        <td
+                          className={`py-3.5 px-4 text-right text-xs font-extrabold tabular-nums ${
+                            isPaid ? 'text-emerald-700' : 'text-slate-400'
                           }`}
                         >
-                          {row.reason}
-                        </p>
-                        {row.subReason && (
-                          <p className="text-[11px] text-slate-500 mt-0.5">{row.subReason}</p>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                          {row.paidInr > 0 ? fmtInr(row.paidInr) : '₹0.00'}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border ${badgeCls}`}
+                          >
+                            {row.stage === 'overdue' ? (
+                              <XCircle className="w-3 h-3" />
+                            ) : isPaid ? (
+                              <CheckCircle2 className="w-3 h-3" />
+                            ) : (
+                              <Clock className="w-3 h-3" />
+                            )}
+                            {badgeLabel}
+                          </span>
+                        </td>
+                        <td className="py-3.5 px-4 max-w-md">
+                          <p
+                            className={`text-xs font-semibold ${
+                              isPaid ? 'text-slate-800' : 'text-red-700'
+                            }`}
+                          >
+                            {row.reason}
+                          </p>
+                          {row.subReason && (
+                            <p className="text-[11px] text-slate-500 mt-0.5">{row.subReason}</p>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-3 text-slate-400">
+                          <ChevronRight className="w-4 h-4" />
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   );
