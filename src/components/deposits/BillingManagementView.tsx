@@ -630,19 +630,6 @@ export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
     return map;
   }, [realBillingDrivers, allWeeks, breakdownMap, currentWeekObj]);
 
-  // Matching driver pills for "Search by Driver -> Click Driver"
-  const matchingDrivers = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return realBillingDrivers.filter((d) => {
-      if (!q) return true;
-      return (
-        d.fullName.toLowerCase().includes(q) ||
-        d.slickDriverId.toLowerCase().includes(q) ||
-        d.mobileNumber.toLowerCase().includes(q)
-      );
-    });
-  }, [realBillingDrivers, search]);
-
   const selectedDriverDetail = selectedDriverId
     ? driverAllCyclesMap.get(selectedDriverId) || null
     : null;
@@ -915,29 +902,59 @@ export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
         </div>
       </div>
 
-      {/* Main Content Card: Search by Driver -> Click Driver OR View Month/Week Table */}
+      {/* Main Content Card: Search + Driver Dropdown -> Selected Driver Cycles OR Weekly-Wise View */}
       <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs overflow-hidden">
-        <div className="p-4 sm:p-5 border-b border-slate-100 space-y-4">
-          {/* Search by Driver Bar + Status Filter */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="relative flex-1 max-w-md">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search by driver name, ID, or mobile..."
-                className="w-full pl-10 pr-8 py-2.5 rounded-xl border border-slate-200 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-[#C8F23A]"
-              />
-              {search && (
-                <button
-                  type="button"
-                  onClick={() => setSearch('')}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+        <div className="p-4 sm:p-5 border-b border-slate-100">
+          {/* Search Bar + Select Driver Dropdown + Status Filter */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 flex-1">
+              <div className="relative flex-1 sm:max-w-xs">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search by driver name, ID, or mobile..."
+                  className="w-full pl-10 pr-8 py-2.5 rounded-xl border border-slate-200 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-[#C8F23A]"
+                />
+                {search && (
+                  <button
+                    type="button"
+                    onClick={() => setSearch('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="sm:min-w-[250px]">
+                <select
+                  aria-label="Select driver"
+                  value={selectedDriverId || ''}
+                  onChange={(e) => setSelectedDriverId(e.target.value || null)}
+                  className={`w-full rounded-xl border px-3.5 py-2.5 text-xs font-bold focus:outline-none focus:ring-2 focus:ring-[#C8F23A] transition-colors ${
+                    selectedDriverId
+                      ? 'border-slate-950 bg-slate-950 text-[#C8F23A]'
+                      : 'border-slate-200 bg-slate-50 text-slate-900 hover:bg-white'
+                  }`}
                 >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
+                  <option value="">
+                    All Drivers — Weekly View ({realBillingDrivers.length})
+                  </option>
+                  {realBillingDrivers.map((d) => {
+                    const info = driverAllCyclesMap.get(d.id);
+                    const summary = info
+                      ? ` • ${info.weeksPaid}w • ${fmtCompactInr(info.totalCollected)}`
+                      : '';
+                    return (
+                      <option key={d.id} value={d.id}>
+                        {d.fullName} ({d.slickDriverId}){summary}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
             </div>
 
             {!selectedDriverDetail && (
@@ -975,44 +992,6 @@ export const BillingManagementView: React.FC<BillingManagementViewProps> = ({
                 ))}
               </div>
             )}
-          </div>
-
-          {/* Clickable Drivers Strip ("Click Driver to see all their weeks, paid count, and cycles") */}
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mr-1">
-              Click Driver:
-            </span>
-            {matchingDrivers.map((d) => {
-              const info = driverAllCyclesMap.get(d.id);
-              const active = selectedDriverId === d.id;
-              return (
-                <button
-                  key={d.id}
-                  type="button"
-                  onClick={() => setSelectedDriverId(active ? null : d.id)}
-                  className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold transition-all ${
-                    active
-                      ? 'border-slate-950 bg-slate-950 text-[#C8F23A] shadow-2xs'
-                      : 'border-slate-200 bg-slate-50 text-slate-800 hover:border-slate-300 hover:bg-slate-100'
-                  }`}
-                >
-                  <span>{d.fullName}</span>
-                  {info && (
-                    <span
-                      className={`px-1.5 py-0.5 rounded-full text-[10px] tabular-nums ${
-                        active
-                          ? 'bg-white/15 text-white'
-                          : info.thisWeekPaid
-                            ? 'bg-emerald-100 text-emerald-700'
-                            : 'bg-amber-100 text-amber-800'
-                      }`}
-                    >
-                      {info.weeksPaid}w • {fmtCompactInr(info.totalCollected)}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
           </div>
         </div>
 
