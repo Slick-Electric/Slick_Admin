@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, BatteryCharging, Bell, Bike, Calendar, CheckCircle2, ChevronDown, ClipboardList, CreditCard, Database, Download, FileText, IndianRupee, Layers, LayoutDashboard, Lock, MapPin, Menu, PanelLeftClose, PanelLeftOpen, PlugZap, RefreshCw, Settings, ShieldCheck, Smartphone, Upload, User, Users, Wallet, X } from 'lucide-react';
+import { AlertTriangle, BatteryCharging, Bell, Bike, Calendar, CheckCircle2, ChevronDown, ClipboardList, CreditCard, Database, Download, FileText, IndianRupee, Layers, LayoutDashboard, MapPin, Menu, PanelLeftClose, PanelLeftOpen, PlugZap, RefreshCw, Settings, ShieldCheck, Smartphone, Upload, User, Users, Wallet, X } from 'lucide-react';
 import type {
   AppReleaseConfig,
   Battery,
@@ -267,16 +267,6 @@ export function App() {
     return () => clearInterval(timer);
   }, [isAuthed]);
 
-  const handleLockPanel = () => {
-    try {
-      localStorage.removeItem(ADMIN_AUTH_STORAGE_KEY);
-    } catch {
-      // Ignore storage error
-    }
-    setIsAuthed(false);
-    setMobileMenuOpen(false);
-  };
-
   const handleResolveZoneAlert = async (alertId: string) => {
     await api.resolveZoneAlert(alertId);
     setZoneAlerts((prev) =>
@@ -467,7 +457,7 @@ export function App() {
             ? 'justify-center px-2 py-2.5'
             : isSubItem
               ? 'justify-between px-3 py-2'
-              : 'justify-between px-3 py-2.5'
+              : 'justify-between px-3 py-2'
         } rounded-xl text-[13px] transition-all ${
           active
             ? 'bg-[#F7FEE7] text-slate-950 font-bold'
@@ -499,10 +489,10 @@ export function App() {
 
   const renderSidebarContent = (isCollapsed = false) => (
     <div className="flex flex-col h-full justify-between bg-white">
-      <div className="overflow-y-auto">
+      <div className="overflow-y-auto no-scrollbar">
         {/* Brand Logo & Collapse Toggle */}
         <div
-          className={`py-4 border-b border-slate-100 flex items-center ${
+          className={`py-3 border-b border-slate-100 flex items-center ${
             isCollapsed ? 'px-3 justify-center' : 'px-4 justify-between gap-2'
           }`}
         >
@@ -522,7 +512,7 @@ export function App() {
               <img
                 src="/slick-brand-logo.png"
                 alt="Slick"
-                className="h-14 w-auto max-w-[172px] object-contain"
+                className="h-11 w-auto max-w-[160px] object-contain"
               />
             )}
           </button>
@@ -595,7 +585,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setAssetMenuOpen((prev) => !prev)}
-                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] transition-all ${
+                className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-[13px] transition-all ${
                   isAssetSection
                     ? 'text-slate-950 font-bold bg-slate-50'
                     : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-950'
@@ -640,7 +630,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setZoneMenuOpen((prev) => !prev)}
-                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] transition-all ${
+                className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-[13px] transition-all ${
                   isZoneSection
                     ? 'text-slate-950 font-bold bg-slate-50'
                     : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-950'
@@ -730,8 +720,8 @@ export function App() {
           }}
           className={`relative w-full flex items-center ${
             isCollapsed
-              ? 'justify-center px-2 py-2.5'
-              : 'justify-between px-3 py-2.5'
+              ? 'justify-center px-2 py-2'
+              : 'justify-between px-3 py-2'
           } rounded-xl text-[13px] transition-all ${
             section === 'settings'
               ? 'bg-[#F7FEE7] text-slate-950 font-bold'
@@ -752,18 +742,6 @@ export function App() {
             {!isCollapsed && <span>Settings</span>}
           </span>
           {!isCollapsed && <span className="w-2 h-2 rounded-full bg-[#65A30D]" />}
-        </button>
-
-        <button
-          type="button"
-          title="Lock / Logout"
-          onClick={handleLockPanel}
-          className={`w-full flex items-center ${
-            isCollapsed ? 'justify-center px-2 py-2.5' : 'gap-2.5 px-3 py-2.5'
-          } rounded-xl text-[13px] font-medium text-slate-600 hover:bg-red-50 hover:text-red-700 transition-all`}
-        >
-          <Lock className="w-4 h-4" />
-          {!isCollapsed && <span>Lock / Logout</span>}
         </button>
       </div>
     </div>
