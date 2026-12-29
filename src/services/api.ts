@@ -74,8 +74,86 @@ import {
   sbUploadMediaFile,
 } from './supabaseRepository';
 
-const API_BASE =
-  (import.meta.env.VITE_API_BASE_URL as string | undefined) || 'http://localhost:4100';
+const isLocalBrowserHost =
+  typeof window !== 'undefined' &&
+  /^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
+const rawApiBase = String(import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const isLocalApiBase = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(rawApiBase);
+// On deployed origins (e.g. Vercel), use same-origin /api unless a real remote API URL is set.
+const API_BASE = isLocalBrowserHost
+  ? rawApiBase || 'http://localhost:4100'
+  : rawApiBase && !isLocalApiBase
+  ? rawApiBase
+  : '';
+
+const OTP_SESSION_PREFIX = 'slick_otp_session_';
+const EMAIL_OTP_CHALLENGE_PREFIX = 'slick_email_otp_challenge_';
+const smsOtpSessionCache = new Map<string, string>();
+const emailOtpChallengeCache = new Map<string, string>();
+
+function setOtpSessionToken(phone: string, token?: string) {
+  const key = phone.replace(/\D/g, '').slice(-10);
+  if (!key) return;
+  if (token) {
+    smsOtpSessionCache.set(key, token);
+    try {
+      sessionStorage.setItem(`${OTP_SESSION_PREFIX}${key}`, token);
+    } catch {
+      // Ignore storage errors
+    }
+  } else {
+    smsOtpSessionCache.delete(key);
+    try {
+      sessionStorage.removeItem(`${OTP_SESSION_PREFIX}${key}`);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
+function getOtpSessionToken(phone: string): string | undefined {
+  const key = phone.replace(/\D/g, '').slice(-10);
+  if (!key) return undefined;
+  const cached = smsOtpSessionCache.get(key);
+  if (cached) return cached;
+  try {
+    return sessionStorage.getItem(`${OTP_SESSION_PREFIX}${key}`) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function setEmailOtpChallengeToken(email: string, token?: string) {
+  const key = email.trim().toLowerCase();
+  if (!key) return;
+  if (token) {
+    emailOtpChallengeCache.set(key, token);
+    try {
+      sessionStorage.setItem(`${EMAIL_OTP_CHALLENGE_PREFIX}${key}`, token);
+    } catch {
+      // Ignore storage errors
+    }
+  } else {
+    emailOtpChallengeCache.delete(key);
+    try {
+      sessionStorage.removeItem(`${EMAIL_OTP_CHALLENGE_PREFIX}${key}`);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
+function getEmailOtpChallengeToken(email: string): string | undefined {
+  const key = email.trim().toLowerCase();
+  if (!key) return undefined;
+  const cached = emailOtpChallengeCache.get(key);
+  if (cached) return cached;
+  try {
+    return sessionStorage.getItem(`${EMAIL_OTP_CHALLENGE_PREFIX}${key}`) || undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
@@ -86,9 +164,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   });
   const text = await res.text();
-  const data = text ? JSON.parse(text) : {};
+  let data: Record<string, unknown> = {};
+  if (text) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      if (!res.ok) {
+        throw new Error(`Request failed (${res.status})`);
+      }
+      throw new Error('Unexpected response from server.');
+    }
+  }
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new Error(String(data.error || `Request failed (${res.status})`));
   }
   return data as T;
 }
@@ -289,16 +377,32 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ apiKey, templateName }),
     }),
-  sendOtp: (mobileNumber: string) =>
-    request<{ ok: boolean; provider: '2factor'; message: string }>('/api/otp/send', {
+  sendOtp: async (mobileNumber: string) => {
+    const res = await request<{
+      ok: boolean;
+      provider: '2factor';
+      sessionToken?: string;
+      message: string;
+    }>('/api/otp/send', {
       method: 'POST',
       body: JSON.stringify({ mobileNumber }),
-    }),
-  verifyOtp: (mobileNumber: string, otp: string) =>
-    request<{ verified: boolean; provider: '2factor' }>('/api/otp/verify', {
+    });
+    if (res.sessionToken) {
+      setOtpSessionToken(mobileNumber, res.sessionToken);
+    }
+    return res;
+  },
+  verifyOtp: async (mobileNumber: string, otp: string) => {
+    const sessionToken = getOtpSessionToken(mobileNumber);
+    const res = await request<{ verified: boolean; provider: '2factor' }>('/api/otp/verify', {
       method: 'POST',
-      body: JSON.stringify({ mobileNumber, otp }),
-    }),
+      body: JSON.stringify({ mobileNumber, otp, sessionToken }),
+    });
+    if (res.verified) {
+      setOtpSessionToken(mobileNumber, undefined);
+    }
+    return res;
+  },
 
   // Email OTP (Custom Domain e.g. verification@slickelectric.in)
   getEmailOtpConfig: () =>
@@ -326,19 +430,33 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
-  sendEmailOtp: (email: string) =>
-    request<{ ok: boolean; provider: string; fromAddress: string; message: string }>(
-      '/api/email-otp/send',
-      {
-        method: 'POST',
-        body: JSON.stringify({ email }),
-      }
-    ),
-  verifyEmailOtp: (email: string, otp: string) =>
-    request<{ verified: boolean }>('/api/email-otp/verify', {
+  sendEmailOtp: async (email: string) => {
+    const res = await request<{
+      ok: boolean;
+      provider: string;
+      fromAddress: string;
+      challengeToken?: string;
+      message: string;
+    }>('/api/email-otp/send', {
       method: 'POST',
-      body: JSON.stringify({ email, otp }),
-    }),
+      body: JSON.stringify({ email }),
+    });
+    if (res.challengeToken) {
+      setEmailOtpChallengeToken(email, res.challengeToken);
+    }
+    return res;
+  },
+  verifyEmailOtp: async (email: string, otp: string) => {
+    const challengeToken = getEmailOtpChallengeToken(email);
+    const res = await request<{ verified: boolean }>('/api/email-otp/verify', {
+      method: 'POST',
+      body: JSON.stringify({ email, otp, challengeToken }),
+    });
+    if (res.verified) {
+      setEmailOtpChallengeToken(email, undefined);
+    }
+    return res;
+  },
 
   // Drivers & Sync
   getDrivers: async () => {
