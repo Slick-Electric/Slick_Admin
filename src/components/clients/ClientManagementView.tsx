@@ -485,9 +485,8 @@ export const ClientManagementView: React.FC<ClientManagementViewProps> = ({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <a
-            href="https://github.com/Slick-Electric/Slick_Admin/releases/download/slick-v1.0.0/Slick.apk"
-            target="_blank"
-            rel="noopener noreferrer"
+            href="/downloads/Slick.apk"
+            download="Slick.apk"
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-[#C8F23A] text-xs font-bold transition-colors"
           >
             <Download className="w-3.5 h-3.5" />

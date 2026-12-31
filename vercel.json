@@ -16,11 +16,18 @@
         { "key": "Content-Type", "value": "application/manifest+json; charset=utf-8" },
         { "key": "Cache-Control", "value": "no-cache" }
       ]
+    },
+    {
+      "source": "/downloads/Slick.apk",
+      "headers": [
+        { "key": "Content-Type", "value": "application/vnd.android.package-archive" },
+        { "key": "Content-Disposition", "value": "attachment; filename=\"Slick.apk\"" }
+      ]
     }
   ],
   "rewrites": [
     {
-      "source": "/((?!api/|sw\\.js$|manifest\\.webmanifest$).*)",
+      "source": "/((?!api/|downloads/|sw\\.js$|manifest\\.webmanifest$).*)",
       "destination": "/index.html"
     }
   ]
