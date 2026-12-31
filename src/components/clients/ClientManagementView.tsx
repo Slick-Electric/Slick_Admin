@@ -232,12 +232,15 @@ export const ClientManagementView: React.FC<ClientManagementViewProps> = ({
     const hasFleetMatch = c.vehicleId && vehicles.some((v) => v.id === c.vehicleId);
     setVehicleMode(c.vehicleMode === 'manual' ? 'manual' : hasFleetMatch ? 'dropdown' : c.vehicleNumber ? 'manual' : 'dropdown');
     setSelectedVehicleId(hasFleetMatch ? c.vehicleId || '' : '');
-    setManualVehicleNumber(c.vehicleMode === 'manual' || !hasFleetMatch ? c.vehicleNumber || '' : '');
+    setManualVehicleNumber(c.vehicleNumber || '');
 
     if (c.batteryId && batteries.some((b) => b.id === c.batteryId)) {
       setBatteryMode('dropdown');
       setSelectedBatteryId(c.batteryId);
-      setManualBatterySerial('');
+      setManualBatterySerial(c.batterySerial || '');
+      setManualBatteryVoltage(c.batteryVoltage || '60V');
+      setManualBatteryCapacityAh(c.batteryCapacityAh || '30Ah');
+      setManualBatteryRangeKm(String(c.batteryRangeKm || 80));
     } else if (c.batterySerial) {
       setBatteryMode('manual');
       setSelectedBatteryId('');
@@ -423,6 +426,47 @@ export const ClientManagementView: React.FC<ClientManagementViewProps> = ({
       flashNotice(`Saved vehicle ${vehicleNumber} for ${assignClient.name}.`);
     } catch (err) {
       setAssignError(err instanceof Error ? err.message : 'Failed to save vehicle assignment.');
+    } finally {
+      setSavingAssign(false);
+    }
+  };
+
+  const handleUnassignVehicle = async () => {
+    if (!assignClient || !assignClient.vehicleNumber) return;
+    if (
+      !window.confirm(
+        `Remove vehicle ${assignClient.vehicleNumber} (and linked battery / 360° video) from ${assignClient.name}?`
+      )
+    ) {
+      return;
+    }
+    setAssignError(null);
+    setSavingAssign(true);
+    try {
+      await api.updateClient(assignClient.id, {
+        vehicleMode: undefined,
+        vehicleId: undefined,
+        vehicleNumber: undefined,
+        vehicleModel: undefined,
+        batteryMode: undefined,
+        batteryId: undefined,
+        batterySerial: undefined,
+        batteryLabel: undefined,
+        batteryVoltage: undefined,
+        batteryCapacityAh: undefined,
+        batteryRangeKm: undefined,
+        batteryMacAddress: undefined,
+        vehicle360VideoUrl: undefined,
+        vehicle360VideoPath: undefined,
+        vehicle360VideoName: undefined,
+        vehicle360VideoSizeBytes: undefined,
+        vehicle360VideoUploadedAt: undefined,
+      });
+      setAssignClient(null);
+      await onRefresh();
+      flashNotice(`Unassigned vehicle from ${assignClient.name}.`);
+    } catch (err) {
+      setAssignError(err instanceof Error ? err.message : 'Failed to unassign vehicle.');
     } finally {
       setSavingAssign(false);
     }
@@ -724,17 +768,30 @@ export const ClientManagementView: React.FC<ClientManagementViewProps> = ({
                       </div>
                     </div>
 
-                    {c.vehicle360VideoUrl && (
-                      <button
-                        type="button"
-                        onClick={() => setPreviewVideoClient(c)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-950 text-[#C8F23A] text-xs font-bold shrink-0 self-start sm:self-center"
-                      >
-                        <Film className="w-3.5 h-3.5" />
-                        360° Video
-                        {c.vehicle360VideoSizeBytes ? ` (${formatMb(c.vehicle360VideoSizeBytes)})` : ''}
-                      </button>
-                    )}
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0 self-start sm:self-center">
+                      {c.vehicle360VideoUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setPreviewVideoClient(c)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-950 text-[#C8F23A] text-xs font-bold"
+                        >
+                          <Film className="w-3.5 h-3.5" />
+                          360° Video
+                          {c.vehicle360VideoSizeBytes ? ` (${formatMb(c.vehicle360VideoSizeBytes)})` : ''}
+                        </button>
+                      )}
+                      {c.vehicleNumber && (
+                        <button
+                          type="button"
+                          onClick={() => openAssignModal(c)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold"
+                          title="Edit assigned vehicle, battery, or 360° video"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          Edit
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {/* Actions */}
@@ -745,7 +802,7 @@ export const ClientManagementView: React.FC<ClientManagementViewProps> = ({
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#C8F23A] hover:bg-[#B8E628] text-slate-950 text-xs font-bold"
                     >
                       <Bike className="w-3.5 h-3.5" />
-                      {c.vehicleNumber ? 'Update Vehicle / 360° Video' : 'Assign Vehicle'}
+                      {c.vehicleNumber ? 'Edit Vehicle / 360° Video' : 'Assign Vehicle'}
                     </button>
 
                     <div className="flex items-center gap-1.5">
@@ -1029,6 +1086,33 @@ export const ClientManagementView: React.FC<ClientManagementViewProps> = ({
                 />
               </div>
 
+              {editingClient && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Assigned Vehicle
+                    </div>
+                    <div className="text-xs font-bold text-slate-900 truncate">
+                      {editingClient.vehicleNumber
+                        ? `${editingClient.vehicleNumber}${editingClient.batterySerial ? ` • ${editingClient.batterySerial}` : ''}`
+                        : 'No vehicle assigned'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = editingClient;
+                      setFormOpen(false);
+                      openAssignModal(target);
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#C8F23A] hover:bg-[#B8E628] text-slate-950 text-xs font-bold shrink-0"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    {editingClient.vehicleNumber ? 'Edit Vehicle' : 'Assign Vehicle'}
+                  </button>
+                </div>
+              )}
+
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
                 <button
                   type="button"
@@ -1060,7 +1144,9 @@ export const ClientManagementView: React.FC<ClientManagementViewProps> = ({
           <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-xl max-h-[92vh] overflow-y-auto shadow-2xl">
             <div className="sticky top-0 bg-white border-b border-slate-100 px-5 py-4 flex items-center justify-between">
               <div>
-                <h3 className="text-base font-extrabold text-slate-950">Assign Vehicle</h3>
+                <h3 className="text-base font-extrabold text-slate-950">
+                  {assignClient.vehicleNumber ? 'Edit Assigned Vehicle' : 'Assign Vehicle'}
+                </h3>
                 <p className="text-[11px] text-slate-500">
                   {assignClient.name} • <span className="font-mono font-bold text-[#3F6212]">{assignClient.clientCode}</span>
                 </p>
@@ -1301,21 +1387,36 @@ export const ClientManagementView: React.FC<ClientManagementViewProps> = ({
                 )}
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setAssignClient(null)}
-                  className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingAssign || videoUploading}
-                  className="px-5 py-2 rounded-xl bg-[#C8F23A] hover:bg-[#B8E628] text-slate-950 text-xs sm:text-sm font-bold disabled:opacity-60"
-                >
-                  {savingAssign ? 'Saving...' : 'Save'}
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                <div>
+                  {assignClient.vehicleNumber && (
+                    <button
+                      type="button"
+                      disabled={savingAssign || videoUploading}
+                      onClick={() => void handleUnassignVehicle()}
+                      className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-red-200 text-xs font-bold text-red-600 hover:bg-red-50 disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Unassign Vehicle
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAssignClient(null)}
+                    className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingAssign || videoUploading}
+                    className="px-5 py-2 rounded-xl bg-[#C8F23A] hover:bg-[#B8E628] text-slate-950 text-xs sm:text-sm font-bold disabled:opacity-60"
+                  >
+                    {savingAssign ? 'Saving...' : assignClient.vehicleNumber ? 'Save Changes' : 'Save'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>
