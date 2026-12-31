@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, BatteryCharging, Bell, Bike, Calendar, CheckCircle2, ChevronDown, ClipboardList, CreditCard, Database, Download, FileText, IndianRupee, Layers, LayoutDashboard, LogOut, MapPin, Menu, PanelLeftClose, PanelLeftOpen, PlugZap, RefreshCw, Settings, ShieldCheck, Smartphone, Upload, User, Users, Wallet, X } from 'lucide-react';
+import { AlertTriangle, BatteryCharging, Bell, Bike, Briefcase, Calendar, CheckCircle2, ChevronDown, ClipboardList, CreditCard, Database, Download, FileText, IndianRupee, Layers, LayoutDashboard, LogOut, MapPin, Menu, PanelLeftClose, PanelLeftOpen, PlugZap, RefreshCw, Settings, ShieldCheck, Smartphone, Upload, User, Users, Wallet, X } from 'lucide-react';
 import type {
   AppReleaseConfig,
   Battery,
   Charger,
+  ClientAccount,
+  ClientIssueReport,
   ComponentAssignment,
   DepositSettings,
   Driver,
@@ -31,6 +33,7 @@ import { VehiclesTab } from './components/vehicles/VehiclesTab';
 import { BatteriesTab } from './components/vehicles/BatteriesTab';
 import { ChargersTab } from './components/vehicles/ChargersTab';
 import { DriverManagementView } from './components/drivers/DriverManagementView';
+import { ClientManagementView } from './components/clients/ClientManagementView';
 import { BillingManagementView } from './components/deposits/BillingManagementView';
 import { FixedDepositView } from './components/deposits/FixedDepositView';
 import { SubscriptionPlansTab } from './components/deposits/SubscriptionPlansTab';
@@ -50,6 +53,7 @@ type SidebarSection =
   | 'batteries'
   | 'chargers'
   | 'drivers'
+  | 'clients'
   | 'zones'
   | 'zone-alerts'
   | 'requests'
@@ -71,6 +75,7 @@ export function App() {
       saved === 'batteries' ||
       saved === 'chargers' ||
       saved === 'drivers' ||
+      saved === 'clients' ||
       saved === 'zones' ||
       saved === 'zone-alerts' ||
       saved === 'requests' ||
@@ -142,6 +147,8 @@ export function App() {
   const [releaseNotice, setReleaseNotice] = useState<string | null>(null);
   const [driverRequests, setDriverRequests] = useState<DriverRequestRecord[]>([]);
   const [staffAccounts, setStaffAccounts] = useState<StaffAccount[]>([]);
+  const [clients, setClients] = useState<ClientAccount[]>([]);
+  const [clientIssues, setClientIssues] = useState<ClientIssueReport[]>([]);
   const [subscriptionPlans, setSubscriptionPlans] = useState<SubscriptionPlan[]>([]);
   const [termsSettings, setTermsSettings] = useState<TermsSettings>({
     id: 'terms_conditions',
@@ -171,7 +178,7 @@ export function App() {
         api.reconcileRazorpayDeposits().catch(() => null),
         new Promise((resolve) => setTimeout(resolve, 2500)),
       ]);
-      const [v, c, b, a, d, dep, plans, terms, reqs, zoneStore, zAlerts, staffList] = await Promise.all([
+      const [v, c, b, a, d, dep, plans, terms, reqs, zoneStore, zAlerts, staffList, clientList, clientIssueList] = await Promise.all([
         api.getVehicles(),
         api.getChargers(),
         api.getBatteries(),
@@ -192,6 +199,8 @@ export function App() {
         })),
         api.getZoneAlerts().catch(() => [] as ZoneOutAlertRecord[]),
         api.getStaffAccounts().catch(() => [] as StaffAccount[]),
+        api.getClients().catch(() => [] as ClientAccount[]),
+        api.getClientIssues().catch(() => [] as ClientIssueReport[]),
       ]);
       const toZoneIdList = (val?: string | string[] | null): string[] => {
         if (Array.isArray(val)) return val.map((x) => String(x || '').trim()).filter(Boolean);
@@ -242,6 +251,8 @@ export function App() {
       setTermsSettings(terms);
       setDriverRequests(reqs);
       setStaffAccounts(staffList);
+      setClients(clientList);
+      setClientIssues(clientIssueList);
       setAppRelease(
         (await api.getAppRelease().catch(() => null)) || {
           versionName: '1.0.0',
@@ -427,7 +438,9 @@ export function App() {
               ? 'Asset Management • Chargers'
               : section === 'drivers'
                 ? 'Driver Management'
-                : section === 'zones'
+                : section === 'clients'
+                  ? 'Client Management'
+                  : section === 'zones'
                   ? 'Zone Management'
                   : section === 'zone-alerts'
                     ? 'Zones • Alerts'
@@ -629,6 +642,16 @@ export function App() {
               key: 'drivers',
               label: 'Driver Management',
               icon: <Users className="w-4 h-4" />,
+            },
+            isCollapsed
+          )}
+
+          {renderNavButton(
+            {
+              key: 'clients',
+              label: 'Client',
+              icon: <Briefcase className="w-4 h-4" />,
+              badge: clientIssues.filter((i) => i.status !== 'Resolved').length || undefined,
             },
             isCollapsed
           )}
@@ -1073,6 +1096,16 @@ export function App() {
                   subscriptionPlans={subscriptionPlans}
                   initialOnboardingOpen={openDriverOnboarding}
                   onConsumeOnboardingFlag={() => setOpenDriverOnboarding(false)}
+                  onRefresh={refreshAll}
+                />
+              )}
+
+              {section === 'clients' && (
+                <ClientManagementView
+                  clients={clients}
+                  clientIssues={clientIssues}
+                  vehicles={vehicles}
+                  batteries={batteries}
                   onRefresh={refreshAll}
                 />
               )}

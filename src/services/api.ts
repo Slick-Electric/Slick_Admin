@@ -2,6 +2,9 @@ import type {
   AppReleaseConfig,
   Battery,
   Charger,
+  ClientAccount,
+  ClientIssueReport,
+  ClientIssueStatus,
   ComponentAssignment,
   DepositSettings,
   Driver,
@@ -23,11 +26,14 @@ import type {
 } from '../types';
 import { isSupabaseConfigured } from '../lib/supabase';
 import {
+  generateNextClientCode,
+  MAX_CLIENT_VIDEO_BYTES,
   sbAssignComponent,
   sbAssignDriverSubscription,
   sbAssignDriverZone,
   sbCreateBattery,
   sbCreateCharger,
+  sbCreateClient,
   sbCreateDriver,
   sbCreateStaffAccount,
   sbCreateSubscriptionPlan,
@@ -35,6 +41,8 @@ import {
   sbCreateZone,
   sbDeleteBattery,
   sbDeleteCharger,
+  sbDeleteClient,
+  sbDeleteClientIssue,
   sbDeleteDriver,
   sbDeleteDriverRequest,
   sbDeleteMedia,
@@ -46,6 +54,8 @@ import {
   sbGetAssignments,
   sbGetBatteries,
   sbGetChargers,
+  sbGetClientIssues,
+  sbGetClients,
   sbGetDepositSettings,
   sbGetDriverRequests,
   sbGetDrivers,
@@ -61,6 +71,8 @@ import {
   sbResolveZoneAlert,
   sbUpdateBattery,
   sbUpdateCharger,
+  sbUpdateClient,
+  sbUpdateClientIssue,
   sbUpdateDepositSettings,
   sbUpdateDriver,
   sbUpdateDriverRequest,
@@ -71,8 +83,11 @@ import {
   sbUpdateSubscriptionPlan,
   sbUpdateVehicle,
   sbUpdateZone,
+  sbUploadClientVideo,
   sbUploadMediaFile,
 } from './supabaseRepository';
+
+export { generateNextClientCode, MAX_CLIENT_VIDEO_BYTES };
 
 const isLocalBrowserHost =
   typeof window !== 'undefined' &&
@@ -831,4 +846,45 @@ export const api = {
     }
     throw lastErr instanceof Error ? lastErr : new Error('Unable to load Razorpay payment history.');
   },
+
+  // Clients Module (direct onboarding, vehicle/battery assignment, 250 MB 360° video, issue reports)
+  getClients: () =>
+    useSb() ? sbGetClients() : Promise.resolve([] as ClientAccount[]),
+  createClient: (payload: Partial<ClientAccount>) =>
+    useSb()
+      ? sbCreateClient(payload)
+      : request<ClientAccount>('/api/client/accounts', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+  updateClient: (id: string, payload: Partial<ClientAccount>) =>
+    useSb()
+      ? sbUpdateClient(id, payload)
+      : request<ClientAccount>(`/api/client/accounts/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        }),
+  deleteClient: (id: string) =>
+    useSb()
+      ? sbDeleteClient(id)
+      : request<{ ok: boolean }>(`/api/client/accounts/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }),
+  uploadClientVideo: (file: File, clientId: string, onProgress?: (pct: number) => void) =>
+    sbUploadClientVideo(file, clientId, onProgress),
+  getClientIssues: () =>
+    useSb() ? sbGetClientIssues() : Promise.resolve([] as ClientIssueReport[]),
+  updateClientIssue: (id: string, payload: { status?: ClientIssueStatus; adminNote?: string }) =>
+    useSb()
+      ? sbUpdateClientIssue(id, payload)
+      : request<ClientIssueReport>(`/api/client/issues/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        }),
+  deleteClientIssue: (id: string) =>
+    useSb()
+      ? sbDeleteClientIssue(id)
+      : request<{ ok: boolean }>(`/api/client/issues/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }),
 };

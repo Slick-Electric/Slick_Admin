@@ -540,3 +540,62 @@ export interface RazorpayPaymentItem {
   errorDescription?: string;
   createdAtIso: string;
 }
+
+export interface ClientAccount {
+  id: string;
+  clientCode: string;
+  name: string;
+  email: string;
+  phone: string;
+  aadhaarNumber: string;
+  aadhaarDocUrl?: string;
+  aadhaarDocPath?: string;
+  hasDeposit: boolean;
+  depositAmountInr: number;
+  initialAmountPaidInr: number;
+  durationDays: number;
+  startDate: string;
+  endDate: string;
+  vehicleMode?: 'dropdown' | 'manual';
+  vehicleId?: string;
+  vehicleNumber?: string;
+  vehicleModel?: string;
+  batteryMode?: 'dropdown' | 'manual';
+  batteryId?: string;
+  batterySerial?: string;
+  batteryLabel?: string;
+  batteryVoltage?: string;
+  batteryCapacityAh?: string;
+  batteryRangeKm?: number;
+  batteryMacAddress?: string;
+  vehicle360VideoUrl?: string;
+  vehicle360VideoPath?: string;
+  vehicle360VideoName?: string;
+  vehicle360VideoSizeBytes?: number;
+  vehicle360VideoUploadedAt?: string;
+  status: 'Active' | 'Inactive';
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt?: string;
+}
+
+export type ClientIssueStatus = 'Open' | 'In Progress' | 'Resolved';
+
+export interface ClientIssueReport {
+  id: string;
+  clientId: string;
+  clientCode: string;
+  clientName: string;
+  clientEmail: string;
+  clientPhone?: string;
+  vehicleNumber?: string;
+  category: string;
+  subject: string;
+  description: string;
+  status: ClientIssueStatus;
+  adminNote?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+

@@ -2379,3 +2379,341 @@ export async function sbDeleteStaffAccount(id: string): Promise<{ ok: boolean }>
   await sbSaveStaffAccounts(filtered);
   return { ok: true };
 }
+
+// ============================================================================
+// CLIENTS MODULE (stored in deposit_settings rows 'client_accounts' & 'client_issues')
+// ============================================================================
+const CLIENT_ACCOUNTS_ROW_ID = 'client_accounts';
+const CLIENT_ISSUES_ROW_ID = 'client_issues';
+export const MAX_CLIENT_VIDEO_BYTES = 250 * 1024 * 1024; // 250 MB
+
+function computeEndDate(startDate: string, durationDays: number): string {
+  const base = startDate ? new Date(`${startDate}T00:00:00Z`) : new Date();
+  if (Number.isNaN(base.getTime())) return '';
+  const days = Math.max(1, Math.round(Number(durationDays) || 1));
+  base.setUTCDate(base.getUTCDate() + days);
+  return base.toISOString().slice(0, 10);
+}
+
+export function generateNextClientCode(existing: Array<{ clientCode?: string }>): string {
+  let maxNum = 0;
+  for (const c of existing) {
+    const match = String(c.clientCode || '').match(/(\d+)$/);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+  return `SLK-CL-${String(maxNum + 1).padStart(4, '0')}`;
+}
+
+export async function sbGetClients(): Promise<import('../types').ClientAccount[]> {
+  const sb = assertSupabase();
+  const { data, error } = await sb
+    .from('deposit_settings')
+    .select('instructions')
+    .eq('id', CLIENT_ACCOUNTS_ROW_ID)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (data?.instructions) {
+    try {
+      const parsed = JSON.parse(String(data.instructions));
+      if (Array.isArray(parsed)) return parsed as import('../types').ClientAccount[];
+    } catch {
+      // Fallback empty
+    }
+  }
+  return [];
+}
+
+async function sbSaveClients(list: import('../types').ClientAccount[]): Promise<void> {
+  const sb = assertSupabase();
+  const nowIso = new Date().toISOString();
+  const { error } = await sb.from('deposit_settings').upsert({
+    id: CLIENT_ACCOUNTS_ROW_ID,
+    fixed_amount_inr: list.length,
+    title: 'Slick Client Accounts',
+    upi_id: null,
+    instructions: JSON.stringify(list),
+    require_before_assignment: false,
+    updated_at: nowIso,
+  });
+  if (error) throw new Error(error.message);
+}
+
+export async function sbCreateClient(
+  payload: Partial<import('../types').ClientAccount>
+): Promise<import('../types').ClientAccount> {
+  const name = String(payload.name || '').trim();
+  const email = String(payload.email || '').trim().toLowerCase();
+  const phone = normalizePhone10(payload.phone || '');
+  const aadhaarNumber = String(payload.aadhaarNumber || '').replace(/\D/g, '').slice(0, 12);
+
+  if (!name) throw new Error('Client name is required.');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error('A valid email ID is required for Slick app login.');
+  }
+  if (phone.length < 10) {
+    throw new Error('A valid 10-digit phone number is required.');
+  }
+  if (aadhaarNumber.length !== 12) {
+    throw new Error('Enter a valid 12-digit Aadhaar card number.');
+  }
+
+  const list = await sbGetClients();
+  if (list.some((c) => c.email.toLowerCase() === email)) {
+    throw new Error('A client with this email ID already exists.');
+  }
+
+  const durationDays = Math.max(1, Math.round(Number(payload.durationDays || 30)));
+  const startDate = payload.startDate || new Date().toISOString().slice(0, 10);
+  const endDate = payload.endDate || computeEndDate(startDate, durationDays);
+  const hasDeposit = Boolean(payload.hasDeposit);
+  const depositAmountInr = hasDeposit ? Math.max(0, Number(payload.depositAmountInr || 0)) : 0;
+  const initialAmountPaidInr = Math.max(0, Number(payload.initialAmountPaidInr || 0));
+  const clientCode = String(payload.clientCode || '').trim() || generateNextClientCode(list);
+  const nowIso = new Date().toISOString();
+
+  const record: import('../types').ClientAccount = {
+    id: `cl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    clientCode,
+    name,
+    email,
+    phone,
+    aadhaarNumber,
+    aadhaarDocUrl: payload.aadhaarDocUrl,
+    aadhaarDocPath: payload.aadhaarDocPath,
+    hasDeposit,
+    depositAmountInr,
+    initialAmountPaidInr,
+    durationDays,
+    startDate,
+    endDate,
+    status: payload.status === 'Inactive' ? 'Inactive' : 'Active',
+    notes: String(payload.notes || '').trim() || undefined,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  await sbSaveClients([record, ...list]);
+  return record;
+}
+
+export async function sbUpdateClient(
+  id: string,
+  payload: Partial<import('../types').ClientAccount>
+): Promise<import('../types').ClientAccount> {
+  const list = await sbGetClients();
+  const idx = list.findIndex((c) => c.id === id);
+  if (idx === -1) throw new Error('Client not found.');
+
+  const prev = list[idx];
+  const nextEmail =
+    payload.email !== undefined ? String(payload.email).trim().toLowerCase() : prev.email;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) {
+    throw new Error('Valid email ID is required.');
+  }
+  if (list.some((c, i) => i !== idx && c.email.toLowerCase() === nextEmail)) {
+    throw new Error('Another client already uses this email ID.');
+  }
+
+  const nextDurationDays =
+    payload.durationDays !== undefined
+      ? Math.max(1, Math.round(Number(payload.durationDays || 1)))
+      : prev.durationDays;
+  const nextStartDate = payload.startDate !== undefined ? payload.startDate : prev.startDate;
+  const nextEndDate =
+    payload.endDate !== undefined
+      ? payload.endDate
+      : payload.durationDays !== undefined || payload.startDate !== undefined
+      ? computeEndDate(nextStartDate, nextDurationDays)
+      : prev.endDate;
+
+  const hasDeposit = payload.hasDeposit !== undefined ? Boolean(payload.hasDeposit) : prev.hasDeposit;
+  const depositAmountInr = hasDeposit
+    ? Math.max(0, Number(payload.depositAmountInr ?? prev.depositAmountInr ?? 0))
+    : 0;
+
+  const updated: import('../types').ClientAccount = {
+    ...prev,
+    ...payload,
+    id: prev.id,
+    clientCode: prev.clientCode,
+    name: payload.name !== undefined ? String(payload.name).trim() : prev.name,
+    email: nextEmail,
+    phone: payload.phone !== undefined ? normalizePhone10(payload.phone) : prev.phone,
+    aadhaarNumber:
+      payload.aadhaarNumber !== undefined
+        ? String(payload.aadhaarNumber).replace(/\D/g, '').slice(0, 12)
+        : prev.aadhaarNumber,
+    hasDeposit,
+    depositAmountInr,
+    initialAmountPaidInr:
+      payload.initialAmountPaidInr !== undefined
+        ? Math.max(0, Number(payload.initialAmountPaidInr || 0))
+        : prev.initialAmountPaidInr,
+    durationDays: nextDurationDays,
+    startDate: nextStartDate,
+    endDate: nextEndDate,
+    updatedAt: new Date().toISOString(),
+  };
+
+  list[idx] = updated;
+  await sbSaveClients(list);
+  return updated;
+}
+
+export async function sbDeleteClient(id: string): Promise<{ ok: boolean }> {
+  const list = await sbGetClients();
+  await sbSaveClients(list.filter((c) => c.id !== id));
+  return { ok: true };
+}
+
+export async function sbGetClientIssues(): Promise<import('../types').ClientIssueReport[]> {
+  const sb = assertSupabase();
+  const { data, error } = await sb
+    .from('deposit_settings')
+    .select('instructions')
+    .eq('id', CLIENT_ISSUES_ROW_ID)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (data?.instructions) {
+    try {
+      const parsed = JSON.parse(String(data.instructions));
+      if (Array.isArray(parsed)) return parsed as import('../types').ClientIssueReport[];
+    } catch {
+      // Fallback empty
+    }
+  }
+  return [];
+}
+
+async function sbSaveClientIssues(list: import('../types').ClientIssueReport[]): Promise<void> {
+  const sb = assertSupabase();
+  const { error } = await sb.from('deposit_settings').upsert({
+    id: CLIENT_ISSUES_ROW_ID,
+    fixed_amount_inr: list.length,
+    title: 'Slick Client Issue Reports',
+    upi_id: null,
+    instructions: JSON.stringify(list),
+    require_before_assignment: false,
+    updated_at: new Date().toISOString(),
+  });
+  if (error) throw new Error(error.message);
+}
+
+export async function sbUpdateClientIssue(
+  id: string,
+  payload: { status?: import('../types').ClientIssueStatus; adminNote?: string }
+): Promise<import('../types').ClientIssueReport> {
+  const list = await sbGetClientIssues();
+  const idx = list.findIndex((x) => x.id === id);
+  if (idx === -1) throw new Error('Issue report not found.');
+  const updated: import('../types').ClientIssueReport = {
+    ...list[idx],
+    status: payload.status ?? list[idx].status,
+    adminNote: payload.adminNote !== undefined ? payload.adminNote : list[idx].adminNote,
+    updatedAt: new Date().toISOString(),
+  };
+  list[idx] = updated;
+  await sbSaveClientIssues(list);
+  return updated;
+}
+
+export async function sbDeleteClientIssue(id: string): Promise<{ ok: boolean }> {
+  const list = await sbGetClientIssues();
+  await sbSaveClientIssues(list.filter((x) => x.id !== id));
+  return { ok: true };
+}
+
+export async function sbUploadClientVideo(
+  file: File,
+  clientId: string,
+  onProgress?: (pct: number) => void
+): Promise<{
+  url: string;
+  storagePath: string;
+  originalFilename: string;
+  fileSizeBytes: number;
+  uploadedAt: string;
+}> {
+  if (file.size > MAX_CLIENT_VIDEO_BYTES) {
+    throw new Error(
+      `Video exceeds the 250 MB maximum limit (${(file.size / (1024 * 1024)).toFixed(1)} MB selected).`
+    );
+  }
+  const sbUrl = String(import.meta.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const sbKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+  const sb = assertSupabase();
+  if (!sbUrl || !sbKey) {
+    throw new Error('Supabase is not configured for video upload.');
+  }
+
+  const bucket = SUPABASE_BUCKETS.vehicle;
+  const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const storagePath = `clients/${clientId}/video-360-${Date.now()}-${safeName}`;
+  const mimeType =
+    file.type ||
+    (/\.(mov|qt)$/i.test(file.name)
+      ? 'video/quicktime'
+      : /\.webm$/i.test(file.name)
+        ? 'video/webm'
+        : /\.mkv$/i.test(file.name)
+          ? 'video/x-matroska'
+          : 'video/mp4');
+
+  // Upload directly to Supabase Storage REST endpoint via XHR for real-time progress (supports up to 250 MB)
+  await new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${sbUrl}/storage/v1/object/${bucket}/${storagePath}`);
+    xhr.setRequestHeader('apikey', sbKey);
+    xhr.setRequestHeader('Authorization', `Bearer ${sbKey}`);
+    xhr.setRequestHeader('Content-Type', mimeType);
+    xhr.setRequestHeader('x-upsert', 'false');
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && onProgress) {
+        onProgress(Math.min(98, Math.round((evt.loaded / evt.total) * 100)));
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
+      } else {
+        let msg = `Video upload failed (${xhr.status})`;
+        try {
+          const parsed = JSON.parse(xhr.responseText || '{}');
+          msg = parsed.message || parsed.error || msg;
+        } catch {
+          // Keep default msg
+        }
+        if (/maximum allowed size|too large|payload too large|entity too large/i.test(msg)) {
+          reject(
+            new Error(
+              `Storage bucket rejected this ${(file.size / (1024 * 1024)).toFixed(1)} MB video (${msg}). Increase the file size limit to 250 MB in Supabase Dashboard → Storage → ${bucket} / Settings.`
+            )
+          );
+          return;
+        }
+        reject(new Error(msg));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network error while uploading 360° video.'));
+    xhr.send(file);
+  });
+
+  onProgress?.(99);
+  const { data: signedData } = await sb.storage
+    .from(bucket)
+    .createSignedUrl(storagePath, 60 * 60 * 24 * 365);
+  const fallbackPublic = sb.storage.from(bucket).getPublicUrl(storagePath).data.publicUrl;
+  onProgress?.(100);
+
+  return {
+    url: signedData?.signedUrl || fallbackPublic || '',
+    storagePath,
+    originalFilename: file.name,
+    fileSizeBytes: file.size,
+    uploadedAt: new Date().toISOString(),
+  };
+}
+
