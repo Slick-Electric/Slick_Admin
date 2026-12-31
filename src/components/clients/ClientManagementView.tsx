@@ -6,6 +6,7 @@ import {
   Calendar,
   CheckCircle2,
   Copy,
+  Download,
   Edit3,
   Eye,
   EyeOff,
@@ -482,7 +483,16 @@ export const ClientManagementView: React.FC<ClientManagementViewProps> = ({
             Register clients, assign vehicles with 360° videos (up to 250 MB), and track issue reports for the <span className="font-semibold text-slate-800">Slick</span> app.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <a
+            href="https://github.com/Slick-Electric/Slick_Admin/releases/download/slick-v1.0.0/Slick.apk"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-[#C8F23A] text-xs font-bold transition-colors"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Download Slick APK
+          </a>
           <button
             type="button"
             onClick={() => void onRefresh()}
